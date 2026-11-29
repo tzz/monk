@@ -31,6 +31,7 @@
 (require 'monk-package)
 (require 'monk-inventory)
 (require 'monk-repo)
+(require 'monk-cli)
 
 (defconst monk-test-fake-facts
   '((kernel . "Linux") (arch . "x86_64") (nodename . "testbox.local")
@@ -8069,6 +8070,145 @@ read from the pid file over TRAMP and reached through nc or socat."
     (cl-letf (((symbol-function 'monk-agent-read-pid-file) (lambda () nil))
               ((symbol-function 'list-system-processes) (lambda () nil)))
       (should-error (monk-agent-poke) :type 'user-error))))
+
+(ert-deftest monk-test-cli-keys-dispatch-and-terminal-guard ()
+  "Keys from the terminal reader dispatch through the bindings: a bound key
+runs its function, ? and h print the list, an unbound key is ignored, and
+an error in a handler is printed and does not escape.  Off a terminal no
+reader starts and nothing is left behind."
+  (require 'monk-cli)
+  ;; let*: the lambdas must close over HITS, which a parallel let has not bound yet
+  (let* ((hits nil) (printed nil)
+         (monk-cli--keys-bindings (list (list ?g (lambda () (push 'g hits)) "converge now")
+                                        (list ?q (lambda () (push 'q hits)) "stop")
+                                        (list ?e (lambda () (error "boom")) "explode"))))
+    (cl-letf (((symbol-function 'monk-cli-print-line) (lambda (text) (push text printed))))
+      (monk-cli--keys-filter nil "gxq")
+      (should (equal '(g q) (reverse hits)))
+      (should-not printed)
+      (monk-cli--keys-filter nil "?")
+      (should (equal "keys: `g' converge now  `q' stop  `e' explode  `?' this list" (car printed)))
+      (monk-cli--keys-filter nil "h")
+      (should (= 2 (length printed)))
+      (monk-cli--keys-filter nil "e")
+      (should (string-match-p "\\`key `e': boom" (car printed)))
+      ;; two keys in one chunk, as a fast typist or a paste delivers them
+      (setq hits nil)
+      (monk-cli--keys-filter nil "gg")
+      (should (equal '(g g) hits))))
+  ;; batch tests have no terminal on stderr: no reader, no stty, no hook
+  (let ((monk-cli--keys-process nil) (monk-cli--keys-device nil) (monk-cli--keys-bindings nil)
+        (stty-calls nil))
+    (cl-letf (((symbol-function 'monk-cli-stderr-tty-p) (lambda () nil))
+              ((symbol-function 'monk-cli--keys-stty) (lambda (&rest args) (push args stty-calls) t)))
+      (should-not (monk-cli-keys-start (list (list ?g #'ignore "x"))))
+      (should-not monk-cli--keys-process)
+      (should-not stty-calls)
+      (should-not (memq #'monk-cli-keys-stop kill-emacs-hook)))))
+
+(ert-deftest monk-test-cli-stderr-device-prefers-the-kernel-name ()
+  "The terminal device comes from the process's ttname attribute, so a
+macOS /dev/fd/2 that is not a symlink (a child opening it would get its
+own stderr) is never handed to the reader; Linux's pts0 spelling maps to
+/dev/pts/0; with no name and no symlink the answer is nil and the
+agent's banner says why."
+  (require 'monk-cli)
+  (monk-test-with-tmpdir dir
+    (let ((pts (concat dir "pts/")) (ttys (concat dir "ttys003")))
+      (make-directory pts) (with-temp-file (concat pts "0") nil) (with-temp-file ttys nil)
+      (cl-letf (((symbol-function 'monk-cli-stderr-tty-p) (lambda () t))
+                ((symbol-function 'file-truename) (lambda (f) (if (equal f "/dev/fd/2") "/dev/fd/2" f))))
+        ;; macOS: devname gives a bare name under /dev; here the fake lives under DIR
+        (cl-letf (((symbol-function 'process-attributes) (lambda (_pid) (list (cons 'ttname ttys)))))
+          (should (equal ttys (monk-cli-stderr-device))))
+        ;; Linux: procfs spells /dev/pts/0 as /dev/pts0; the slash form is what exists
+        (cl-letf (((symbol-function 'process-attributes) (lambda (_pid) '((ttname . "/dev/pts0"))))
+                  ((symbol-function 'file-exists-p)
+                   (lambda (f) (or (equal f "/dev/fd/2") (equal f "/dev/pts/0")))))
+          (should (equal "/dev/pts/0" (monk-cli-stderr-device))))
+        ;; nothing usable: nil, and the reader says so instead of failing quietly
+        (cl-letf (((symbol-function 'process-attributes) (lambda (_pid) '((ttname . "")))))
+          (should-not (monk-cli-stderr-device))
+          (should-not (monk-cli-keys-start (list (list ?g #'ignore "x"))))
+          (should (equal "no terminal device found for standard error" monk-cli--keys-failure)))))))
+
+(ert-deftest monk-test-cli-keys-reader-restores-the-terminal ()
+  "With a readable device the reader runs `cat' on it in raw mode, feeds its
+bytes to the filter, and `monk-cli-keys-stop' puts the device back to sane
+and drops the exit hook.  A FIFO stands in for the terminal."
+  (require 'monk-cli)
+  (skip-unless (executable-find "mkfifo"))
+  (monk-test-with-tmpdir dir
+    (let* ((fifo (concat dir "tty"))
+           (hits nil) (stty-calls nil)
+           (monk-cli--keys-process nil) (monk-cli--keys-device nil) (monk-cli--keys-bindings nil))
+      (should (= 0 (call-process "mkfifo" nil nil nil fifo)))
+      ;; a writer must hold the FIFO open or cat sees EOF at once
+      (let ((writer (start-process "writer" nil "sh" "-c" (format "sleep 0.3; printf g > %s; sleep 5" fifo))))
+        (unwind-protect
+            (cl-letf (((symbol-function 'monk-cli-stderr-device) (lambda () fifo))
+                      ((symbol-function 'monk-cli--keys-stty)
+                       (lambda (device mode) (push (cons device mode) stty-calls) t)))
+              (should (monk-cli-keys-start (list (list ?g (lambda () (push 'g hits)) "converge now"))))
+              (should (equal (list (cons fifo "-icanon -echo min 1")) stty-calls))
+              (should (memq #'monk-cli-keys-stop kill-emacs-hook))
+              (let ((deadline (+ (float-time) 3)))
+                (while (and (null hits) (< (float-time) deadline))
+                  (accept-process-output nil 0.05)))
+              (should (equal '(g) hits))
+              (monk-cli-keys-stop)
+              (should (equal (cons fifo "sane") (car stty-calls)))
+              (should-not monk-cli--keys-process)
+              (should-not monk-cli--keys-device)
+              (should-not (memq #'monk-cli-keys-stop kill-emacs-hook)))
+          (delete-process writer))))))
+
+(ert-deftest monk-test-agent-terminal-keys ()
+  "The agent's g converges with origin \"key g\" (queued during a run), q stops
+the loop, and no reader is started off a terminal or when the option is off."
+  (require 'monk-agent)
+  (let* ((converges nil) (printed nil) (origins nil)
+         (monk-agent--policy #'ignore)
+         (monk-agent--running t)
+         (monk-agent--converging nil) (monk-agent--converge-again nil)
+         (monk-agent-terminal-keys t)
+         (monk-cli--tty nil)
+         (monk-log-level nil))
+    (cl-letf (((symbol-function 'monk-agent--full-converge-1)
+               (lambda (_policy timed) (push monk-agent--run-origin origins) (push timed converges)))
+              ((symbol-function 'monk-cli-print-line) (lambda (text) (push text printed))))
+      (should (equal '(?g ?q) (mapcar #'car (monk-agent-key-bindings))))
+      ;; g: a timed converge (reload first), tagged with the key
+      (funcall (nth 1 (assq ?g (monk-agent-key-bindings))))
+      (should (equal '(t) converges))
+      (should (equal '("key g") origins))
+      (should (string-match-p "`g': converging now" (car printed)))
+      ;; g during a run: queued, served after
+      (setq converges nil printed nil)
+      (let ((monk-agent--converging t))
+        (funcall (nth 1 (assq ?g (monk-agent-key-bindings))))
+        (should-not converges)
+        (should monk-agent--converge-again)
+        (should (string-match-p "queued" (car printed))))
+      ;; q: the loop flag drops; during a run the line says the stop waits
+      (setq printed nil)
+      (let ((monk-agent--converging t) (monk-agent--running t))
+        (funcall (nth 1 (assq ?q (monk-agent-key-bindings))))
+        (should-not monk-agent--running)
+        (should (string-match-p "`q': stopping after this run; `C-c' interrupts it now" (car printed))))
+      (setq printed nil monk-agent--running t)
+      (funcall (nth 1 (assq ?q (monk-agent-key-bindings))))
+      (should-not monk-agent--running)
+      (should (string-match-p "`q': stopping\\'" (car printed)))
+      ;; the help line ends with the C-c note the agent passes along
+      (let ((monk-cli--keys-bindings (monk-agent-key-bindings))
+            (monk-cli--keys-note monk-agent-keys-note))
+        (should (string-suffix-p "`?' this list  `C-c' interrupts the autopilot at once" (monk-cli-keys-help))))
+      ;; no terminal, or keys off: nothing starts
+      (cl-letf (((symbol-function 'monk-cli-keys-start) (lambda (&rest _) (error "must not start"))))
+        (should-not (monk-agent--keys-start))
+        (let ((monk-cli--tty t) (monk-agent-terminal-keys nil))
+          (should-not (monk-agent--keys-start)))))))
 
 (ert-deftest monk-test-watch-repath-follows-retargeted-symlink ()
   "When a watched path's symlink is retargeted, the repath tick restarts the watch on the new place."

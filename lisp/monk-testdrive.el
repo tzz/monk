@@ -654,7 +654,30 @@ so `~' in the policy lands there."
         (monk-testdrive--checks
          (cons (string-match-p "^\\[Service\\]$" (monk-agent-service-unit)) "service unit")
          (cons (string-match-p "^Accept=yes$" (monk-agent-socket-unit)) "socket unit")
-         (cons (string-match-p "^StandardInput=socket$" (monk-agent-template-unit)) "template unit"))))))
+         (cons (string-match-p "^StandardInput=socket$" (monk-agent-template-unit)) "template unit"))))
+    (monk-testdrive--step "agent" "terminal keys: g converges now, q stops, ? lists them"
+      ;; no terminal here: the keys are fed to the reader's filter, as
+      ;; the `cat' on the tty device would deliver them
+      (require 'monk-cli)
+      (let* ((converges nil) (printed nil)
+             (monk-agent--policy #'ignore) (monk-agent--running t)
+             (monk-agent--converging nil) (monk-agent--converge-again nil)
+             (monk-cli--keys-bindings (monk-agent-key-bindings))
+             (monk-cli--keys-note monk-agent-keys-note))
+        (cl-letf (((symbol-function 'monk-agent--full-converge-1)
+                   (lambda (_policy timed) (push (cons timed monk-agent--run-origin) converges)))
+                  ((symbol-function 'monk-cli-print-line) (lambda (text) (push text printed))))
+          (monk-cli--keys-filter nil "g")
+          (monk-cli--keys-filter nil "?")
+          (monk-cli--keys-filter nil "q")
+          (monk-testdrive--checks
+           (cons (equal '((t . "key g")) converges) (format "g: %S" converges))
+           (cons (seq-some (lambda (l) (and (string-match-p "\\`keys: `g' converge now  `q' stop after this run" l)
+                                             (string-suffix-p "`C-c' interrupts the autopilot at once" l)))
+                           printed)
+                 (format "?: %S" printed))
+           (cons (null monk-agent--running) "q did not stop the loop")
+           (cons (null (monk-agent--keys-start)) "a reader started with no terminal")))))))
 
 (defun monk-testdrive--section-guards ()
   "CELL and CEL guards, skip reasons, the Salt failure model, query."
