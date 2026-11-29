@@ -5,7 +5,7 @@
 ;; Author: Teodor Zlatanov <tzz@lifelogs.com>
 ;; Keywords: tools, unix, files, processes, comm
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 0.15.0
+;; Version: 0.16.0
 ;; URL: https://github.com/tzz/monk
 
 ;; Licensed under the Apache License, Version 2.0 (the "License");
@@ -82,12 +82,12 @@
 
 ;;;; Version
 
-(defconst monk-version "0.15.0"
+(defconst monk-version "0.16.0"
   "Monk's version.  Patch for small work, minor for a large ask.
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-11-28.5"
+(defconst monk-build "2026-11-28.6"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -234,6 +234,21 @@ redisplay and `C-g' working."
 
 (defconst monk-tramp-method "ssh"
   "TRAMP method for remote machines.")
+
+(defcustom monk-tramp-fallback-method "ssh"
+  "TRAMP method a run falls back to when a machine's own does not answer.
+A machine reached over a faster method (`rpc', tramp-rpc's server)
+whose server is down, not yet deployed, or being replaced is still
+reachable the plain way.  Before the facts, `monk-machine-settle-method'
+tries the machine's method once with `monk-tramp-probe-timeout';
+when that fails and this one answers, the run uses this one and the
+run's notes say so.  Nil disables the fallback: the machine is then
+unreachable, as before."
+  :type '(choice (const nil) string))
+
+(defcustom monk-tramp-probe-timeout 15
+  "Seconds `monk-machine-settle-method' gives a method to answer `true'."
+  :type 'natnum)
 
 (defconst monk-tramp-sudo-method "sudo"
   "TRAMP method used as the second hop for privileged operations.")
@@ -741,7 +756,13 @@ came from the history database, nil when there are none.")
                        :initform nil
                        :documentation "When non-nil, this machine being unreachable does not make
 the run not ok.  A laptop that is often away.  The inventory variable
-`ignore_unreachable' sets it."))
+`ignore_unreachable' sets it.")
+   (method-fallback :initarg :method-fallback
+                    :initform nil
+                    :documentation "Set by `monk-machine-settle-method' when the machine's own
+method did not answer and `monk-tramp-fallback-method' did: (WANTED
+. REASON).  `method' then holds the fallback for this run; reports
+read this to say why."))
   "A machine that Monk manages.")
 
 (defvar monk-facts-ready-functions nil
@@ -826,9 +847,18 @@ The next compile gathers them again.  Ansible's --flush-cache."
   "Return non-nil when M belongs to GROUP, a symbol."
   (memq group (oref m groups)))
 
+(defvar monk--method-override nil
+  "TRAMP method the resource being performed asked for with `:method'.
+Bound by `monk--run-node-once' around one resource's check, diff,
+repair, and verify, so every path and command of that resource goes
+over it instead of the machine's own method.  Nil means none.")
+
 (cl-defmethod monk-machine-method ((m monk-machine))
-  "Return the TRAMP method that reaches M: its own, else `monk-tramp-method'."
-  (or (oref m method) monk-tramp-method))
+  "Return the TRAMP method that reaches M.
+The resource's `:method' override when one is being performed, else
+M's own, else `monk-tramp-method'.  A machine reached over rpc runs a
+resource that replaces the rpc server itself over ssh, for example."
+  (or monk--method-override (oref m method) monk-tramp-method))
 
 (cl-defmethod monk-machine-connection ((m monk-machine))
   "Return how M is reached: `local', or its TRAMP method as a symbol.
@@ -836,6 +866,48 @@ The next compile gathers them again.  Ansible's --flush-cache."
   (if (monk-machine-local-p m)
       'local
     (intern (monk-machine-method m))))
+
+(defun monk-machine-method-answers-p (m method)
+  "Return nil when METHOD reaches M, else the reason it did not.
+Runs `true' through METHOD with `monk-tramp-probe-timeout'.  An exit
+other than zero, a timeout, or a TRAMP connection error is a reason;
+the probe never signals."
+  (let ((probe (clone m :method method :facts nil)))
+    (condition-case err
+        (let ((exec (monk-exec probe "true" :timeout monk-tramp-probe-timeout)))
+          (cond
+           ((monk-exec-ok-p exec) nil)
+           ((monk-exec-timed-out-p exec)
+            (format "%s: no answer within %ds" method monk-tramp-probe-timeout))
+           (t (format "%s: exit %d %s" method (monk-exec-exit-code exec)
+                      (monk-unreachable-reason (monk-exec-output exec))))))
+      (error (format "%s: %s" method (monk-unreachable-reason (error-message-string err)))))))
+
+(cl-defmethod monk-machine-settle-method ((m monk-machine))
+  "Make sure M's method answers before a run; fall back when it does not.
+A local machine, a machine already on `monk-tramp-fallback-method',
+or one settled earlier in this process is left alone.  Otherwise M's
+own method is probed once; when it fails and the fallback answers, M
+runs over the fallback and `method-fallback' records why.  When
+neither answers, nothing changes: the facts step reports unreachable
+as before.  Return the reason the own method failed, or nil."
+  (let ((wanted (monk-machine-method m))
+        (fallback monk-tramp-fallback-method))
+    (cond
+     ((monk-machine-local-p m) nil)
+     ((oref m method-fallback) (cdr (oref m method-fallback)))
+     ((or (null fallback) (equal wanted fallback)) nil)
+     (t
+      (let ((reason (monk-machine-method-answers-p m wanted)))
+        (when reason
+          (let ((fallback-reason (monk-machine-method-answers-p m fallback)))
+            (if fallback-reason
+                (monk-log 'warn "%s: %s; %s did not answer either (%s)"
+                          (oref m name) reason fallback fallback-reason)
+              (monk-log 'warn "%s: %s; using %s for this run" (oref m name) reason fallback)
+              (oset m method fallback)
+              (oset m method-fallback (cons wanted reason)))))
+        reason)))))
 
 (cl-defmethod monk-machine-remote-prefix ((m monk-machine) &optional sudo)
   "Return the TRAMP prefix for M.
@@ -1661,7 +1733,12 @@ and degree stay.  For a resource whose content is a secret.
 Ansible's no_log.")
    (sudo :initarg :sudo
          :initform nil
-         :documentation "Perform the resource as root."))
+         :documentation "Perform the resource as root.")
+   (method :initarg :method
+           :initform nil
+           :documentation "TRAMP method for this resource on a remote machine, a string.
+Nil means the machine's own.  For the resource that cannot go the
+usual way: a rebuild of the rpc server goes over ssh."))
   :abstract t
   :documentation "Base class.  Subclasses implement `monk-check' and `monk-repair'.")
 
@@ -1746,13 +1823,15 @@ A git checkout is the model: one `ls-remote', one `fetch', no shared
 state.  Nil, the default, runs the resource on its own.")
 
 (cl-defmethod monk-resource-parallel-p ((r monk-resource))
-  "Return non-nil unless R escalates with sudo.
+  "Return non-nil unless R escalates with sudo or names its own method.
 Most resources can run beside others: each acts on its own paths or
 asks its own question.  Classes with one shared database are held to
 one at a time through `monk-parallel-class-limits' instead.  A sudo
 resource stays serial: TRAMP's sudo hop answers the password prompt
-synchronously, and two hops at once would ask twice."
-  (not (oref r sudo)))
+synchronously, and two hops at once would ask twice.  A `:method'
+resource stays serial too: a batch shares one connection for the
+whole machine, and the override is bound around one node only."
+  (not (or (oref r sudo) (oref r method))))
 
 (cl-defgeneric monk-check-prepare-p (resource)
   "Return non-nil when RESOURCE's class implements `monk-check-prepare'.
@@ -2081,7 +2160,7 @@ with no connection to fill it, then the index is asked again."
 
 (defconst monk--common-keys
   '(:only-if :not-if :classes :when :require :watch :watch-action :onchanges :onfail
-    :prereq :listen :retry :order :fatal :handled :tags :no-log :sudo)
+    :prereq :listen :retry :order :fatal :handled :tags :no-log :sudo :method)
   "Keywords every resource constructor accepts.")
 
 ;;;; Tags
@@ -2949,9 +3028,12 @@ An all-evidence plist then reads as no change."
 (defun monk--run-node-once (resource machine result verdict detail dry-run)
   "One check-and-repair of RESOURCE on MACHINE into RESULT.
 VERDICT and DETAIL come from `monk--requisite-verdict'.  With DRY-RUN,
-report only.  After a repair, `monk-resource-verify' can still fail it."
+report only.  After a repair, `monk-resource-verify' can still fail it.
+A RESOURCE with its own `:method' is performed over it: every path
+and command below sees it through `monk-machine-method'."
   (condition-case err
-      (let* ((monk--check-evidence nil)
+      (let* ((monk--method-override (or (oref resource method) monk--method-override))
+             (monk--check-evidence nil)
              (resumed (and (eq monk--parallel-phase 'repair)
                            (assq resource monk--parallel-changes)))
              ;; the repair phase of a batch has the changes already
@@ -3887,6 +3969,10 @@ unreachable, and requisites elsewhere can name it."
   (let ((nodes nil) (index 0))
     (setq monk--unreachable-at-compile nil)
     (dolist (m machines)
+      ;; a remote machine's method is tried before anything depends on
+      ;; it, so an rpc server that is down turns into a run over ssh,
+      ;; not into an unreachable machine
+      (monk-machine-settle-method m)
       (unless (oref m facts)
         ;; Fresh cached facts spare a connection; a stale or empty
         ;; cache means gathering, and an unreachable machine then falls
@@ -4128,6 +4214,9 @@ Without VERBOSE, omit kept and skipped results."
                       (oref m name)
                       (if (monk-run-dry-run run) " (dry run)" "")
                       (monk-run-summary run (oref m name))))
+      (when (oref m method-fallback)
+        (insert (format "   over %s, not %s: %s\n" (oref m method)
+                        (car (oref m method-fallback)) (cdr (oref m method-fallback)))))
       (when verbose
         (insert (monk-machine-describe-string m "   "))))
     (when (monk-run-reasons run)
