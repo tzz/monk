@@ -88,6 +88,118 @@
     (should (equal "/ssh:host.example:/etc/hosts" (monk-machine-path plain "/etc/hosts")))
     (should (equal (expand-file-name "~/x") (monk-machine-path local "~/x")))))
 
+(ert-deftest monk-test-remote-prefix-honors-machine-and-resource-method ()
+  "A machine's method shapes its prefix; a resource's :method overrides it for
+that resource's check and repair only, and keeps it off the parallel batches."
+  (let ((rpc (monk-machine :name "r" :address "h.example" :user "u" :method "rpc")))
+    (should (equal "/rpc:u@h.example:" (monk-machine-remote-prefix rpc)))
+    (should (eq 'rpc (monk-machine-connection rpc)))
+    ;; the override is dynamic: only inside a node's run
+    (let ((monk--method-override "ssh"))
+      (should (equal "/ssh:u@h.example:" (monk-machine-remote-prefix rpc)))
+      (should (equal "/ssh:u@h.example:/x" (monk-machine-path rpc "/x"))))
+    (should (equal "/rpc:u@h.example:" (monk-machine-remote-prefix rpc)))
+    (let ((plain (monk-command-resource :name "a" :program "true"))
+          (own (monk-command-resource :name "b" :program "true" :method "ssh")))
+      (should (equal "ssh" (oref own method)))
+      (should (monk-resource-parallel-p plain))
+      (should-not (monk-resource-parallel-p own))))
+  ;; the constructor accepts :method like any common key, and the run
+  ;; binds it around the node: the fake exec sees ssh for that command
+  ;; and rpc for the other
+  (let* ((m (monk-machine :name "r" :address "h.example" :method "rpc"))
+         (seen nil)
+         (monk-log-level nil))
+    (oset m facts monk-test-fake-facts)
+    (oset m classes (monk-hard-classes m))
+    (cl-letf (((symbol-function 'monk-exec)
+               (lambda (mm program &rest _)
+                 (push (cons program (monk-machine-method mm)) seen)
+                 ;; `true' is the settle probe: answer it, so the
+                 ;; machine keeps rpc; the guards fail, so both repair
+                 (monk-exec-create :exit-code (if (equal program "true") 0 1) :output ""))))
+      (let ((run (monk-converge m (lambda (_m)
+                                    (monk-command "over-rpc" "a" :unless '("test-a"))
+                                    (monk-command "over-ssh" "b" :unless '("test-b") :method "ssh"))
+                               :dry-run t)))
+        (should (= 2 (monk-run-count run monk-status-would-repair)))
+        (should (equal "rpc" (cdr (assoc "test-a" seen))))
+        (should (equal "ssh" (cdr (assoc "test-b" seen))))
+        ;; the probe ran once, over the machine's own method
+        (should (equal '(("true" . "rpc")) (seq-filter (lambda (c) (equal (car c) "true")) seen)))))))
+
+(ert-deftest monk-test-settle-method-falls-back-when-own-method-is-down ()
+  "A machine on rpc whose server does not answer runs over ssh for this run,
+with the reason kept on the machine; one that answers is left alone; a
+machine neither reaches stays as it was, and a local machine is never probed."
+  (let ((monk-log-level nil)
+        (monk-tramp-fallback-method "ssh")
+        (monk-tramp-probe-timeout 1))
+    (cl-flet ((machine () (monk-machine :name "r" :address "h.example" :method "rpc")))
+      ;; rpc dead, ssh alive
+      (let ((m (machine)) (probes nil))
+        (cl-letf (((symbol-function 'monk-exec)
+                   (lambda (mm program &rest _)
+                     (push (cons program (oref mm method)) probes)
+                     (if (equal (oref mm method) "rpc")
+                         (monk-exec-create :exit-code 255 :output "rpc: connect: Connection refused")
+                       (monk-exec-create :exit-code 0 :output "")))))
+          (should (string-match-p "Connection refused" (monk-machine-settle-method m)))
+          (should (equal "ssh" (oref m method)))
+          (should (equal "rpc" (car (oref m method-fallback))))
+          (should (equal '(("true" . "ssh") ("true" . "rpc")) probes))
+          ;; settled once: the second call probes nothing more
+          (monk-machine-settle-method m)
+          (should (= 2 (length probes)))))
+      ;; rpc alive: untouched, one probe
+      (let ((m (machine)) (count 0))
+        (cl-letf (((symbol-function 'monk-exec)
+                   (lambda (&rest _) (cl-incf count) (monk-exec-create :exit-code 0 :output ""))))
+          (should-not (monk-machine-settle-method m))
+          (should (equal "rpc" (oref m method)))
+          (should-not (oref m method-fallback))
+          (should (= 1 count))))
+      ;; both dead: method stays, no fallback recorded
+      (let ((m (machine)))
+        (cl-letf (((symbol-function 'monk-exec)
+                   (lambda (&rest _) (monk-exec-create :exit-code 255 :output "ssh: No route to host"))))
+          (should (monk-machine-settle-method m))
+          (should (equal "rpc" (oref m method)))
+          (should-not (oref m method-fallback))))
+      ;; a TRAMP signal from the probe is a reason, not an error
+      (let ((m (machine)))
+        (cl-letf (((symbol-function 'monk-exec)
+                   (lambda (mm &rest _)
+                     (if (equal (oref mm method) "rpc")
+                         (signal 'file-error (list "Opening remote file" "Tramp failed to connect"))
+                       (monk-exec-create :exit-code 0 :output "")))))
+          (should (string-match-p "Tramp failed" (monk-machine-settle-method m)))
+          (should (equal "ssh" (oref m method)))))
+      ;; fallback off: nothing probed
+      (let ((m (machine)) (monk-tramp-fallback-method nil) (count 0))
+        (cl-letf (((symbol-function 'monk-exec)
+                   (lambda (&rest _) (cl-incf count) (monk-exec-create :exit-code 255 :output ""))))
+          (should-not (monk-machine-settle-method m))
+          (should (= 0 count))))
+      ;; local: never probed
+      (let ((count 0))
+        (cl-letf (((symbol-function 'monk-exec)
+                   (lambda (&rest _) (cl-incf count) (monk-exec-create :exit-code 0 :output ""))))
+          (should-not (monk-machine-settle-method (monk-test-machine)))
+          (should (= 0 count)))))))
+
+(ert-deftest monk-test-run-report-names-the-method-fallback ()
+  (let* ((m (monk-machine :name "r" :address "h.example" :method "ssh"))
+         (monk-log-level nil))
+    (oset m facts monk-test-fake-facts)
+    (oset m classes (monk-hard-classes m))
+    (oset m method-fallback (cons "rpc" "rpc: connect: Connection refused"))
+    (cl-letf (((symbol-function 'monk-exec)
+               (lambda (&rest _) (monk-exec-create :exit-code 0 :output ""))))
+      (let ((run (monk-converge m (lambda (_m) (monk-command "x" "true" :unless '("true"))) :dry-run t)))
+        (should (string-match-p "over ssh, not rpc: rpc: connect: Connection refused"
+                                (monk-run-report-string run)))))))
+
 (ert-deftest monk-test-hard-classes ()
   (let ((m (monk-machine :name "Box-1" :vars '((mine . t) (observer . nil) (count . 3))
                          :groups '(macs home world))))
