@@ -427,6 +427,131 @@ not a verdict on anything."
                                               (mapconcat #'cdr (monk-run-flapping run) ", ")))
               ""))))
 
+;;;; Keys from the terminal
+;;
+;; A batch Emacs never reads its keyboard: `read-event' in batch reads
+;; stdin a line at a time, and the agent's stdin may be a pipe or
+;; closed.  The terminal itself is still there: the character device
+;; that standard error resolves to.  A small `sh' puts that device in
+;; raw mode and `cat's it into a pipe, so every key press arrives as
+;; process output inside the agent's `accept-process-output' wait.
+;; `stty' is restored when the reader stops and when Emacs exits.
+
+(defvar monk-cli--keys-process nil
+  "The reader process behind `monk-cli-keys-start', or nil.")
+
+(defvar monk-cli--keys-device nil
+  "The terminal device the key reader put in raw mode, or nil.")
+
+(defvar monk-cli--keys-bindings nil
+  "Alist of (CHAR FUNCTION DESCRIPTION) in effect while keys are read.")
+
+(defvar monk-cli--keys-note nil
+  "Text `monk-cli-keys-help' appends after the bindings, or nil.
+For keys the reader does not see, such as C-c, which the terminal
+turns into SIGINT before any process reads it.")
+
+(defun monk-cli-stderr-device ()
+  "Return the path of the terminal device this Emacs writes standard error to.
+Nil when standard error is not a terminal.  The name comes from the
+process's own `ttname' attribute, which the kernel supplies (procfs on
+Linux, `devname' on macOS), with the device file resolved from
+/dev/fd/2 as the fallback.  That fallback is Linux-only in practice:
+on macOS /dev/fd/2 is not a symlink, `file-truename' returns it
+unchanged, and a child process that opens \"/dev/fd/2\" gets its own
+standard error, which `call-process' points at /dev/null."
+  (when (monk-cli-stderr-tty-p)
+    (let ((named (alist-get 'ttname (process-attributes (emacs-pid))))
+          (resolved (file-truename (if (file-exists-p "/dev/fd/2") "/dev/fd/2" "/dev/stderr"))))
+      (cond
+       ((and (stringp named) (not (string-empty-p named))
+             (file-exists-p (if (string-prefix-p "/" named) named (concat "/dev/" named))))
+        (if (string-prefix-p "/" named) named (concat "/dev/" named)))
+       ((and (stringp named) (not (string-empty-p named))
+             ;; Linux spells pts/0 as "/dev/pts0" in the attribute; try the slash form
+             (string-match "\\`/dev/pts\\([0-9]+\\)\\'" named)
+             (file-exists-p (format "/dev/pts/%s" (match-string 1 named))))
+        (format "/dev/pts/%s" (match-string 1 named)))
+       ((not (string-prefix-p "/dev/fd/" resolved)) resolved)))))
+
+(defun monk-cli--keys-filter (_process keys)
+  "Dispatch each character of KEYS through `monk-cli--keys-bindings'.
+A key that is not bound is ignored; `?' and `h' print the bindings.
+An error in a handler is printed, not raised, so a bad key cannot
+take the agent down."
+  (dolist (char (string-to-list keys))
+    (let ((binding (assq char monk-cli--keys-bindings)))
+      (cond
+       (binding
+        (condition-case err
+            (funcall (nth 1 binding))
+          (error (monk-cli-print-line (format "key `%c': %s" char (error-message-string err))))))
+       ((memq char '(?? ?h))
+        (monk-cli-print-line (monk-cli-keys-help)))))))
+
+(defun monk-cli-keys-help ()
+  "Return one line that names every bound key, then `monk-cli--keys-note'.
+Keys are quoted the way Emacs quotes them in documentation: `g'."
+  (concat "keys: "
+          (mapconcat (lambda (b) (format "`%c' %s" (nth 0 b) (nth 2 b)))
+                     monk-cli--keys-bindings "  ")
+          "  `?' this list"
+          (if monk-cli--keys-note (concat "  " monk-cli--keys-note) "")))
+
+(defun monk-cli--keys-stty (device mode)
+  "Run `stty MODE' on terminal DEVICE; nil when stty is not there."
+  (eql 0 (ignore-errors
+           (call-process "sh" nil nil nil "-c"
+                         (format "stty %s <%s 2>/dev/null" mode (shell-quote-argument device))))))
+
+(defvar monk-cli--keys-failure nil
+  "Why the last `monk-cli-keys-start' did not start a reader, or nil.")
+
+(defun monk-cli-keys-start (bindings &optional note)
+  "Read single keys from the terminal and act on them per BINDINGS.
+BINDINGS is a list of (CHAR FUNCTION DESCRIPTION); NOTE is text the
+help line ends with.  Return the reader process, or nil off a
+terminal or when the device cannot be read; the reason is then in
+`monk-cli--keys-failure'.  Safe to call again: the old reader is
+stopped first."
+  (monk-cli-keys-stop)
+  (setq monk-cli--keys-failure nil)
+  (let ((device (monk-cli-stderr-device)))
+    (cond
+     ((null device)
+      (setq monk-cli--keys-failure "no terminal device found for standard error")
+      nil)
+     ((not (file-readable-p device))
+      (setq monk-cli--keys-failure (format "%s is not readable" device))
+      nil)
+     ((not (monk-cli--keys-stty device "-icanon -echo min 1"))
+      (setq monk-cli--keys-failure (format "stty failed on %s" device))
+      nil)
+     (t
+      (setq monk-cli--keys-device device
+            monk-cli--keys-bindings bindings
+            monk-cli--keys-note note
+            monk-cli--keys-process
+            (make-process :name "monk-keys"
+                          :command (list "sh" "-c" (format "exec cat <%s" (shell-quote-argument device)))
+                          :connection-type 'pipe :noquery t
+                          :filter #'monk-cli--keys-filter
+                          :sentinel #'ignore))
+      (add-hook 'kill-emacs-hook #'monk-cli-keys-stop)
+      monk-cli--keys-process))))
+
+(defun monk-cli-keys-stop ()
+  "Stop reading keys and give the terminal its line discipline back."
+  (when monk-cli--keys-process
+    (ignore-errors (delete-process monk-cli--keys-process))
+    (setq monk-cli--keys-process nil))
+  (when monk-cli--keys-device
+    (monk-cli--keys-stty monk-cli--keys-device "sane")
+    (setq monk-cli--keys-device nil))
+  (setq monk-cli--keys-bindings nil
+        monk-cli--keys-note nil)
+  (remove-hook 'kill-emacs-hook #'monk-cli-keys-stop))
+
 ;;;; Enable
 
 (defun monk-cli-enable ()
@@ -442,6 +567,7 @@ Detects the terminal once.  Safe to call more than once."
 (defun monk-cli-disable ()
   "Turn terminal progress off."
   (remove-hook 'monk-progress-functions #'monk-cli--progress)
+  (monk-cli-keys-stop)
   (monk-cli-idle-stop)
   (setq monk-cli--idle-text-function nil)
   (when monk-cli--timer (cancel-timer monk-cli--timer))

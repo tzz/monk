@@ -469,6 +469,55 @@ in use, nil when nothing could be watched."
   (let ((monk-agent--run-origin "SIGUSR1"))
     (monk-agent--full-converge monk-agent--policy t)))
 
+;;;; Keys on the terminal
+;;
+;; `make monk' leaves the agent in the foreground of a terminal, and
+;; the natural thing to do there is press a key: g to run the policy
+;; again without waiting for the timer, q to stop.  The keys arrive
+;; through `monk-cli-keys-start', which reads the terminal device
+;; standard error sits on, so they work whatever stdin is.  Under
+;; launchd or systemd there is no terminal and nothing is read.
+
+(defcustom monk-agent-terminal-keys t
+  "When non-nil, the agent in a terminal answers single keys.
+g converges now (reload first, as the timer does), q stops the agent,
+? prints the list.  Off a terminal nothing is read."
+  :type 'boolean)
+
+(defun monk-agent--key-converge ()
+  "The g key: reload what changed and converge now.
+During a run the request is queued, as a SIGUSR1 would be."
+  (monk-cli-print-line
+   (format "%s `g': %s" (monk-cli--color "1" "monk-agent")
+           (if (monk-agent--run-in-progress-p) "converge queued after this run" "converging now")))
+  (let ((monk-agent--run-origin "key g"))
+    (monk-agent--full-converge monk-agent--policy t)))
+
+(defun monk-agent--key-stop ()
+  "The q key: stop the agent after this run.
+Between runs that is now.  During a run the key is read inside the
+run's own wait, so the stop takes effect when the run ends; the line
+says so.  C-c interrupts a run at once, as before."
+  (monk-cli-print-line
+   (format "%s `q': %s" (monk-cli--color "1" "monk-agent")
+           (if (monk-agent--run-in-progress-p) "stopping after this run; `C-c' interrupts it now" "stopping")))
+  (monk-agent-stop))
+
+(defun monk-agent-key-bindings ()
+  "Return the (CHAR FUNCTION DESCRIPTION) list the agent reads on a terminal."
+  (list (list ?g #'monk-agent--key-converge "converge now")
+        (list ?q #'monk-agent--key-stop "stop after this run")))
+
+(defconst monk-agent-keys-note "`C-c' interrupts the autopilot at once"
+  "What the key help says about C-c, which is SIGINT, not a key the reader sees.")
+
+(defun monk-agent--keys-start ()
+  "Start reading keys when `monk-agent-terminal-keys' and a terminal allow it.
+Return the reader process or nil."
+  (and monk-agent-terminal-keys
+       monk-cli--tty
+       (monk-cli-keys-start (monk-agent-key-bindings) monk-agent-keys-note)))
+
 ;;;###autoload
 (defun monk-agent-poke (&optional pid)
   "Make the agent of this user converge now, with a reload first.
@@ -859,14 +908,18 @@ is already recorded."
     ;; and SIGTERM runs `kill-emacs-hook'.  Both must end the loop, not
     ;; leave a half-torn watch.
     (add-hook 'kill-emacs-hook #'monk-agent-stop)
-    (monk-cli-print-line
-     (format "%s %s build %s start on %s%s as %s, ledger %s, socket %s, full converge every %ss%s"
-             (monk-cli--color "1" "monk-agent") monk-version monk-build (oref m name)
-             (if monk-agent--probation (monk-cli--color "33" " ON PROBATION (dry runs)") "")
-             (monk-owner-string (monk-owner))
-             (abbreviate-file-name (monk-agent-ledger-path))
-             (abbreviate-file-name (monk-agent-local-socket-path)) monk-agent-full-interval
-             (if monk-cli--tty "" "  (no terminal: progress off)")))
+    (let ((keys (monk-agent--keys-start)))
+      (monk-cli-print-line
+       (format "%s %s build %s start on %s%s as %s, ledger %s, socket %s, full converge every %ss%s"
+               (monk-cli--color "1" "monk-agent") monk-version monk-build (oref m name)
+               (if monk-agent--probation (monk-cli--color "33" " ON PROBATION (dry runs)") "")
+               (monk-owner-string (monk-owner))
+               (abbreviate-file-name (monk-agent-ledger-path))
+               (abbreviate-file-name (monk-agent-local-socket-path)) monk-agent-full-interval
+               (cond ((not monk-cli--tty) "  (no terminal: progress off)")
+                     (keys (concat "  " (monk-cli--color "90" (monk-cli-keys-help))))
+                     ((not monk-agent-terminal-keys) "")
+                     (t (concat "  " (monk-cli--color "33" (format "(keys off: %s)" monk-cli--keys-failure))))))))
     (let ((delay (monk-agent-splay-seconds)))
       (when (> delay 0)
         (monk-cli-print-line (format "splay: first converge in %ds" delay))
@@ -908,6 +961,7 @@ is already recorded."
       (define-key special-event-map [sigusr1] #'ignore)
       (monk-agent-stop-local)
       (monk-cli-idle-stop)
+      (monk-cli-keys-stop)
       (monk-cli-disable)
       (monk-cli-print-line "monk-agent: stop"))))
 
