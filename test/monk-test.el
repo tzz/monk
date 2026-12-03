@@ -7373,36 +7373,68 @@ at the formatted text, not the format string (2026-10-11)."
       (should-not (seq-find (lambda (m) (string-prefix-p "monk: " m)) seen)))))
 
 (ert-deftest monk-test-agent-reloads-stale-source-in-place ()
-  "A timed converge reloads edited libraries and the policy file; nothing restarts."
+  "A timed converge reloads edited libraries and edited policy-side files;
+nothing restarts.  The policy side is every file under the policy
+directory that `load-history' knows, so a site file the policy requires
+counts too (an edit to one went unnoticed for three days, 2026-12-02)."
   (require 'monk-agent)
   (monk-test-with-tmpdir dir
-    (let* ((policy-file (concat dir "policy.el"))
+    (let* ((policy-file (concat (file-truename dir) "policy.el"))
+           (site-file (concat (file-truename dir) "site.el"))
            (monk-agent-policy-file policy-file)
-           (monk-agent--policy-file-mtime nil)
+           (monk-agent--policy-file-mtimes nil)
            (reloaded nil) (loaded nil)
-           (monk-log-level nil))
-      (with-temp-file policy-file (insert ";; -*- lexical-binding: t; -*-\n(defun monk-test--agent-pol (_m) nil)\n"))
+           (monk-log-level nil)
+           (load-history load-history))
+      (with-temp-file site-file (insert ";; -*- lexical-binding: t; -*-\n(defvar monk-test--site-list nil)\n(provide 'monk-test-site)\n"))
+      (with-temp-file policy-file (insert ";; -*- lexical-binding: t; -*-\n(require 'monk-test-site)\n(defun monk-test--agent-pol (_m) nil)\n"))
+      ;; as the real agent sees it: site loaded first (the policy required it)
+      (push (list site-file '(provide . monk-test-site)) load-history)
+      (push (list policy-file '(defun . monk-test--agent-pol)) load-history)
+      (should (equal (list site-file policy-file) (monk-agent-policy-files)))
+      (monk-agent--note-policy-files)
+      (should (= 2 (length monk-agent--policy-file-mtimes)))
       (cl-letf (((symbol-function 'monk-stale-libraries) (lambda () '((monk-sync . 120))))
                 ((symbol-function 'monk-reload) (lambda (&rest _) (setq reloaded t)))
                 ((symbol-function 'load) (lambda (file &rest _) (push file loaded) t)))
-        ;; first timed converge: library stale, policy never loaded by the agent -> both
+        ;; library stale, policy files as loaded: only the library reloads
+        ;; (the first stale check in a session also starts the socket)
         (let ((note (monk-agent--reload-if-stale)))
           (should reloaded)
-          (should (equal (list policy-file) loaded))
-          (should (string-match-p "reloaded monk-sync, reloaded policy policy.el" note)))
-        ;; nothing changed since: no reload
+          (should-not loaded)
+          (should (string-prefix-p "reloaded monk-sync" note))
+          (should-not (string-match-p "policy" note)))
         (setq reloaded nil loaded nil)
         (cl-letf (((symbol-function 'monk-stale-libraries) (lambda () nil)))
           (should-not (monk-agent--reload-if-stale))
-          (should-not reloaded)
-          (should-not loaded)
-          ;; the policy file is edited: only it reloads
-          (sleep-for 0.05)
-          (set-file-times policy-file (time-add (current-time) 2))
+          ;; the site file alone is edited: it reloads, the policy file does not
+          (set-file-times site-file (time-add (current-time) 2))
           (let ((note (monk-agent--reload-if-stale)))
-            (should (equal (list policy-file) loaded))
+            (should (equal (list site-file) loaded))
             (should-not reloaded)
-            (should (equal "reloaded policy policy.el" note))))
+            (should (equal "reloaded policy site.el" note)))
+          ;; nothing since
+          (setq loaded nil)
+          (should-not (monk-agent--reload-if-stale))
+          ;; both edited: site first (it loaded first), then the policy file
+          (set-file-times site-file (time-add (current-time) 4))
+          (set-file-times policy-file (time-add (current-time) 4))
+          (let ((note (monk-agent--reload-if-stale)))
+            (should (equal (list site-file policy-file) (reverse loaded)))
+            (should (equal "reloaded policy site.el, reloaded policy policy.el" note)))
+          ;; a file required by a later reload joins the set without a reload of its own
+          (setq loaded nil)
+          (let ((extra (concat (file-truename dir) "extra.el")))
+            (with-temp-file extra (insert ";; -*- lexical-binding: t; -*-\n(provide 'monk-test-extra)\n"))
+            (push (list extra '(provide . monk-test-extra)) load-history)
+            (should-not (monk-agent--reload-if-stale))
+            (should (assoc extra monk-agent--policy-file-mtimes))
+            (should-not loaded))
+          ;; a policy-side file that fails to load is a note, not an error
+          (set-file-times site-file (time-add (current-time) 6))
+          (cl-letf (((symbol-function 'load) (lambda (&rest _) (error "unbalanced"))))
+            (should (equal "policy reload of site.el FAILED" (monk-agent--reload-if-stale))))
+          (monk-agent-stop-local))
         ;; a failing reload is a note, not an error, and the line keeps saying so
         (cl-letf (((symbol-function 'monk-stale-libraries) (lambda () '((monk-ui . 5))))
                   ((symbol-function 'monk-reload) (lambda (&rest _) (error "boom"))))
