@@ -288,16 +288,29 @@ line.  Brew prints a lot; the reason is in those.  Capped at four."
   (format "exit %d: %s" (monk-exec-exit-code exec)
           (monk--brew-failure-summary-string (monk-exec-output exec))))
 
-(cl-defmethod monk-resource-class-init ((_r monk-brew-resource) (m monk-machine))
+(defconst monk-brew-network-hosts '("github.com")
+  "Hosts Homebrew reaches for `brew update' and for taps and bottles.
+Formulae come from GitHub; a Mac that cannot resolve it is off the
+network as far as brew is concerned.")
+
+(cl-defmethod monk-resource-network-hosts ((_r monk-brew-resource))
+  (delete-dups (append (cl-call-next-method) monk-brew-network-hosts)))
+
+(cl-defmethod monk-resource-class-init ((r monk-brew-resource) (m monk-machine))
   "Update Homebrew on M once per run, so no install call does it noisily.
 A failed update is logged with brew's own error lines, and installs
-go on against the taps as they are."
-  (let ((exec (monk-exec m monk-brew-program "update" "--quiet")))
-    (if (monk-exec-ok-p exec)
-        "brew update"
-      (monk-log 'warn "%s: brew update failed (%s); installs go on with stale taps"
-                (oref m name) (monk--brew-failure-summary exec))
-      nil)))
+go on against the taps as they are.  Off the network (a brew host does
+not resolve) the update is not tried and one quiet line says so."
+  (let ((offline (monk-resource-offline-host r)))
+    (if offline
+        (progn (monk-log 'info "%s: brew update skipped, offline (%s does not resolve)" (oref m name) offline)
+               nil)
+      (let ((exec (monk-exec m monk-brew-program "update" "--quiet")))
+        (if (monk-exec-ok-p exec)
+            "brew update"
+          (monk-log 'warn "%s: brew update failed (%s); installs go on with stale taps"
+                    (oref m name) (monk--brew-failure-summary exec))
+          nil)))))
 
 (cl-defmethod monk-package-program ((_r monk-brew-resource))
   monk-brew-program)
@@ -645,6 +658,9 @@ path.  NAME is the link, usually /Applications/Name.app."
 (defclass monk-brew-tap-resource (monk-resource)
   ()
   "A Homebrew tap NAME.")
+
+(cl-defmethod monk-resource-network-hosts ((_r monk-brew-tap-resource))
+  (delete-dups (append (cl-call-next-method) monk-brew-network-hosts)))
 
 (cl-defmethod monk-check ((r monk-brew-tap-resource) (m monk-machine))
   (unless (member (downcase (oref r name))

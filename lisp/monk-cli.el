@@ -405,7 +405,8 @@ A partial run, one a watch or :only restricted, says how many
 resources it left out instead of counting them as skipped: those are
 not a verdict on anything."
   (let* ((parts nil)
-         (unselected (monk-run-unselected-count run)))
+         (unselected (monk-run-unselected-count run))
+         (offline (monk-run-offline-count run)))
     ;; a dry run says so first: on a clean host its counts are all
     ;; kept and read exactly like an apply otherwise
     (when (monk-run-dry-run run)
@@ -416,6 +417,7 @@ not a verdict on anything."
         (when (> n 0)
           (push (format "%s %d %s" (monk-cli-glyph status) n status) parts))))
     (concat (string-join (nreverse parts) "  ")
+            (if (> offline 0) (monk-cli--color "90" (format "  offline: %d" offline)) "")
             (if (> unselected 0)
                 (monk-cli--color "90" (format "  partial: %d of %d" (- (length (monk-run-results run)) unselected)
                                               (length (monk-run-results run))))

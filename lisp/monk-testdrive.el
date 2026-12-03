@@ -1037,6 +1037,26 @@ so `~' in the policy lands there."
            (cons (eq monk-status-skipped (monk-result-status (monk-run-result run '("drive" . "tools")))) "not skipped")
            (cons (equal "brew is not on this machine" (monk-result-comment (monk-run-result run '("drive" . "tools"))))
                  (format "comment %S" (monk-result-comment (monk-run-result run '("drive" . "tools")))))))))
+    (monk-testdrive--step "salt" "offline: a resource whose host does not resolve is skipped, not failed"
+      ;; the resolver is faked: the drive must not depend on the network
+      (let* ((seen nil)
+             (run (cl-letf (((symbol-function 'monk-network-resolve-p)
+                             (lambda (host) (push host seen) (not (equal host "dark.invalid")))))
+                    (monk-converge m (lambda (_m)
+                                       (monk-git "~/offline-clone" "https://dark.invalid/o/n.git")
+                                       (monk-command "fetch" "true" :network "dark.invalid" :creates "~/offline-fetched")
+                                       (monk-directory "~/offline-ok"))
+                                   :passes 1)))
+             (clone (monk-run-result run '("drive" . "~/offline-clone"))))
+        (monk-testdrive--checks
+         (cons (eq monk-status-skipped (monk-result-status clone)) (format "clone %S" (monk-result-status clone)))
+         (cons (equal "offline: dark.invalid does not resolve" (monk-result-comment clone))
+               (format "comment %S" (monk-result-comment clone)))
+         (cons (eq monk-status-skipped (monk-result-status (monk-run-result run '("drive" . "fetch")))) "command not skipped")
+         (cons (eq monk-status-repaired (monk-result-status (monk-run-result run '("drive" . "~/offline-ok")))) "local work stopped")
+         (cons (= 2 (monk-run-offline-count run)) (format "offline count %d" (monk-run-offline-count run)))
+         (cons (monk-run-ok-p run) "run not ok")
+         (cons (equal '("dark.invalid") (delete-dups seen)) (format "lookups %S" seen)))))
     (monk-testdrive--step "salt" "events carry tags; results carry seq"
       (let* ((run (monk-converge m #'monk-testdrive--policy :passes 1))
              (events (monk-run-events run))

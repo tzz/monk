@@ -5,7 +5,7 @@
 ;; Author: Teodor Zlatanov <tzz@lifelogs.com>
 ;; Keywords: tools, unix, files, processes, comm
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 0.16.1
+;; Version: 0.17.0
 ;; URL: https://github.com/tzz/monk
 
 ;; Licensed under the Apache License, Version 2.0 (the "License");
@@ -82,12 +82,12 @@
 
 ;;;; Version
 
-(defconst monk-version "0.16.1"
+(defconst monk-version "0.17.0"
   "Monk's version.  Patch for small work, minor for a large ask.
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-02.1"
+(defconst monk-build "2026-12-03.1"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -1738,7 +1738,15 @@ Ansible's no_log.")
            :initform nil
            :documentation "TRAMP method for this resource on a remote machine, a string.
 Nil means the machine's own.  For the resource that cannot go the
-usual way: a rebuild of the rpc server goes over ssh."))
+usual way: a rebuild of the rpc server goes over ssh.")
+   (network :initarg :network
+            :initform nil
+            :documentation "Hosts this resource needs on the network, beyond the machine itself.
+A string or a list of strings; a URL is reduced to its host.  Classes
+that reach out (git, brew, rsync) fill it from their own arguments
+through `monk-resource-network-hosts'; the policy sets it for a
+command that fetches.  When one of the hosts does not resolve, the
+resource is handled per `monk-offline-policy' instead of failing."))
   :abstract t
   :documentation "Base class.  Subclasses implement `monk-check' and `monk-repair'.")
 
@@ -1866,6 +1874,94 @@ Nil means the resource only re-checks.")
 
 (cl-defmethod monk-default-watch-action ((_r monk-resource))
   nil)
+
+(defcustom monk-offline-policy 'skip
+  "What a resource does when a host it needs on the network does not resolve.
+`skip': the resource is skipped with the host named, and the run
+summary counts it as offline; this is the default, since a laptop
+off the network has nothing to do for a checkout or a brew install.
+`kept': the resource reports kept, as if nothing were due; for a run
+that must stay green on a plane.  `fail': the old behaviour, the
+command runs and fails on its own."
+  :type '(choice (const skip) (const kept) (const fail)))
+
+(defconst monk-skip-offline-format "offline: %s does not resolve"
+  "Skip comment for a resource whose network host is not reachable.")
+
+(cl-defgeneric monk-resource-network-hosts (resource)
+  "Return the hosts RESOURCE needs on the network, a list of strings.
+The default is the `network' slot, each entry reduced to a host when
+it is a URL.  A class that reaches out from its own arguments adds
+theirs: git its remote, brew the Homebrew hosts, rsync its destination.
+The local machine itself is never listed; that is the transport's
+business.")
+
+(defun monk-url-host (string)
+  "Return the host in STRING: a URL, `user@host:path', or a bare host.
+Nil for a local path or an empty string."
+  (cond
+   ((or (null string) (string-empty-p string)) nil)
+   ((string-match "\\`[a-zA-Z][a-zA-Z0-9+.-]*://\\(?:[^/@]*@\\)?\\(\\[[^]]+\\]\\|[^/:]+\\)" string)
+    (string-trim (match-string 1 string) "\\[" "\\]"))
+   ((string-match "\\`\\(?:[^/@:]+@\\)?\\([^/:]+\\):" string)
+    (match-string 1 string))
+   ((or (string-prefix-p "/" string) (string-prefix-p "~" string) (string-prefix-p "." string)) nil)
+   ((string-match-p "\\`[^/]+\\'" string) string)))
+
+(cl-defmethod monk-resource-network-hosts ((r monk-resource))
+  (delete-dups
+   (delq nil (mapcar #'monk-url-host
+                     (let ((n (oref r network))) (if (listp n) n (list n)))))))
+
+(defconst monk-network-local-hosts '("localhost" "127.0.0.1" "::1")
+  "Hosts that are never offline.")
+
+(defconst monk-network-resolvers
+  '(("getent" "ahosts") ("dscacheutil" "-q" "host" "-a" "name"))
+  "Programs that resolve a host name without a word on our terminal.
+Each entry is the program and the arguments the host follows; the
+first one found on the PATH is used.  glibc has `getent', macOS has
+`dscacheutil'.  Both exit 0 with output for a name that resolves.")
+
+(defun monk-network--resolver ()
+  "Return the resolver command from `monk-network-resolvers' that exists here."
+  (seq-find (lambda (entry) (executable-find (car entry))) monk-network-resolvers))
+
+(defun monk-network-resolve-p (host)
+  "Return non-nil when HOST resolves, with no output on standard error.
+`network-lookup-address-info' reports a failed lookup through the C
+`message', which in batch writes to stderr past `inhibit-message';
+one such line per host per run would land above the agent's status
+line.  So a small resolver program answers first, and the Lisp
+lookup is the fallback where neither exists."
+  (let ((resolver (monk-network--resolver)))
+    (if resolver
+        (with-temp-buffer
+          (and (eql 0 (apply #'call-process (car resolver) nil t nil (append (cdr resolver) (list host))))
+               ;; dscacheutil exits 0 for an unknown name too, with no lines
+               (string-match-p "[0-9a-f]" (buffer-string))
+               t))
+      (let ((inhibit-message t))
+        (and (or (ignore-errors (network-lookup-address-info host 'ipv4))
+                 (ignore-errors (network-lookup-address-info host 'ipv6)))
+             t)))))
+
+(defun monk-network-host-reachable-p (host)
+  "Return non-nil when HOST resolves from this Emacs; cached for the run.
+A name lookup is the cheapest question that tells a laptop off the
+network from one on it: it fails at once with no resolver, and a
+bare IP address passes without a query.  A host that resolves and
+then refuses a connection is the command's own failure to report."
+  (or (and (member host monk-network-local-hosts) t)
+      (monk-with-run-cache (list 'network-host host)
+        (monk-network-resolve-p host))))
+
+(defun monk-resource-offline-host (resource)
+  "Return the first network host of RESOURCE that does not resolve, or nil.
+Nil also when `monk-offline-policy' is `fail', so the command runs."
+  (and (not (eq monk-offline-policy 'fail))
+       (seq-find (lambda (host) (not (monk-network-host-reachable-p host)))
+                 (monk-resource-network-hosts resource))))
 
 (cl-defgeneric monk-resource-available-p (resource machine)
   "Return nil when RESOURCE can run on MACHINE, else a reason string.
@@ -2160,7 +2256,7 @@ with no connection to fill it, then the index is asked again."
 
 (defconst monk--common-keys
   '(:only-if :not-if :classes :when :require :watch :watch-action :onchanges :onfail
-    :prereq :listen :retry :order :fatal :handled :tags :no-log :sudo :method)
+    :prereq :listen :retry :order :fatal :handled :tags :no-log :sudo :method :network)
   "Keywords every resource constructor accepts.")
 
 ;;;; Tags
@@ -2886,6 +2982,7 @@ execution model."
     (pcase-let ((`(,verdict . ,detail)
                  (let* ((mock (and monk--current-run (monk-run-mock monk--current-run)))
                         (dark (monk--machine-unreachable-p machine))
+                        (offline nil)
                         (reason (and (not dark) (monk-node-selected node)
                                      (or (condition-case err
                                              (monk-resource-skip-reason resource machine)
@@ -2903,12 +3000,25 @@ execution model."
                                                            (progn (monk--mark-unreachable machine (error-message-string err))
                                                                   (setq dark (error-message-string err))
                                                                   nil)
-                                                         (signal (car err) (cdr err))))))))))
+                                                         (signal (car err) (cdr err))))))
+                                         ;; A host the resource needs that does not
+                                         ;; resolve: offline, per `monk-offline-policy'.
+                                         ;; After the class's own availability (a
+                                         ;; missing brew is the better reason) and
+                                         ;; before its check, so no `git' or `brew'
+                                         ;; runs to fail on a closed network.
+                                         (and (not mock) (not dark)
+                                              (let ((host (monk-resource-offline-host resource)))
+                                                (and host
+                                                     (if (eq monk-offline-policy 'kept)
+                                                         (progn (setq offline host) nil)
+                                                       (format monk-skip-offline-format host)))))))))
                    (cond
                     (dark (cons 'unreachable dark))
                     ((not (monk-node-selected node))
                      (cons 'skip monk-skip-not-selected))
                     (reason (cons 'skip reason))
+                    (offline (cons 'offline offline))
                     (mock
                      ;; Requisites still evaluate in a mock run, so
                      ;; onchanges and onfail skips show up as they would.
@@ -2922,6 +3032,10 @@ execution model."
        ((eq verdict 'skip)
         (setf (monk-result-status result) monk-status-skipped
               (monk-result-comment result) detail))
+       ;; `monk-offline-policy' kept: green, with the host in the comment
+       ((eq verdict 'offline)
+        (setf (monk-result-status result) monk-status-kept
+              (monk-result-comment result) (format monk-skip-offline-format detail)))
        ((eq verdict 'mock)
         (setf (monk-result-status result) monk-status-kept
               (monk-result-degree result) monk-degree-satisfied
@@ -3246,10 +3360,16 @@ With DRY-RUN, report only."
     (dolist (node group) (monk--deliver node 'progress 'node-start :node node))
     (let* ((mock (and monk--current-run (monk-run-mock monk--current-run)))
            (unavailable (and (not mock) (monk-resource-available-p aggregate m)))
+           ;; the merged resource's hosts are its members' hosts; off the
+           ;; network every member is skipped (or kept) with the same reason
+           (offline-host (and (not mock) (not unavailable) (monk-resource-offline-host aggregate)))
+           (offline-kept (and offline-host (eq monk-offline-policy 'kept)))
+           (offline-skip (and offline-host (not offline-kept) (format monk-skip-offline-format offline-host)))
            (skips (mapcar (lambda (node)
                             (or (and (not (monk-node-selected node)) monk-skip-not-selected)
                                 (monk-resource-skip-reason (monk-node-resource node) m)
                                 unavailable
+                                offline-skip
                                 (let ((v (monk--requisite-verdict node nodes)))
                                   (and (eq (car v) 'skip) (cdr v)))))
                           group))
@@ -3262,6 +3382,8 @@ With DRY-RUN, report only."
        ((seq-every-p #'identity skips) nil)
        (mock (setf (monk-result-status aggregate-result) monk-status-kept
                    (monk-result-comment aggregate-result) monk-comment-mocked))
+       (offline-kept (setf (monk-result-status aggregate-result) monk-status-kept
+                           (monk-result-comment aggregate-result) (format monk-skip-offline-format offline-host)))
        (t
         (monk--class-init-once aggregate m)
         (monk--run-node-once aggregate m aggregate-result 'run nil dry-run)
@@ -3285,7 +3407,8 @@ With DRY-RUN, report only."
             ((null mine)
              (setf (monk-result-status result) monk-status-kept
                    (monk-result-degree result) monk-degree-satisfied
-                   (monk-result-comment result) (and mock monk-comment-mocked)))
+                   (monk-result-comment result) (cond (mock monk-comment-mocked)
+                                                      (offline-kept (monk-result-comment aggregate-result)))))
             (t (setf (monk-result-status result) (monk-result-status aggregate-result)
                      (monk-result-degree result) monk-degree-satisfied
                      (monk-result-changes result) mine
@@ -4177,6 +4300,18 @@ the report shows them elsewhere."
     (string-join (nreverse parts) ", ")))
 
 ;;;; Text reporting
+
+(defun monk-run-offline-count (run &optional machine)
+  "Return how many results of RUN, or of MACHINE, were left alone as offline.
+Those carry a `monk-skip-offline-format' comment: a host they need did
+not resolve, per `monk-offline-policy'.  Both the skipped and the kept
+form count, so the line reads the same whichever policy is on."
+  (let ((prefix (substring monk-skip-offline-format 0 (string-match-p "%s" monk-skip-offline-format))))
+    (seq-count (lambda (r) (and (memq (monk-result-status r) (list monk-status-skipped monk-status-kept))
+                                (stringp (monk-result-comment r))
+                                (string-prefix-p prefix (monk-result-comment r))
+                                (or (null machine) (equal (monk-result-machine r) machine))))
+               (monk-run-results run))))
 
 (defun monk-run-unselected-count (run &optional machine)
   "Return how many results of RUN, or of MACHINE, a partial run left out.

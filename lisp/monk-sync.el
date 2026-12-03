@@ -235,6 +235,16 @@ the symbol `none' for rsync's own.  The symbol `default' (what a
 policy gets without `:transport') means `monk-rsync-default-transport'."))
   "A destination kept in step with sources through rsync.")
 
+(cl-defmethod monk-resource-network-hosts ((r monk-rsync-resource))
+  "Hosts of the remote sides, `host:path' or `rsync://host/', either way."
+  (delete-dups
+   (append (cl-call-next-method)
+           (delq nil (mapcar (lambda (path)
+                               (and (or (string-prefix-p "rsync://" path)
+                                        (string-match-p "\\`[^/]+:" path))
+                                    (monk-url-host path)))
+                             (cons (oref r destination) (oref r sources)))))))
+
 (cl-defmethod monk-resource-available-p ((r monk-rsync-resource) (m monk-machine))
   "Return nil when R can run on M: rsync exists and the :reachable host answers.
 Both are availability, not policy: a mock run asks neither."

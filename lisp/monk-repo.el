@@ -520,6 +520,12 @@ under MONK_HOME."
                 :documentation "The source object, made once per instance."))
   "A file whose content is a path in a repository at a revision.")
 
+(cl-defmethod monk-resource-network-hosts ((r monk-repo-file-resource))
+  "The repository host when the file comes from a URL; a checkout is local."
+  (delete-dups (append (cl-call-next-method)
+                       (delq nil (list (and (oref r repo) (not (oref r checkout))
+                                            (monk-url-host (oref r repo))))))))
+
 (cl-defmethod monk-repo--source-of ((r monk-repo-file-resource))
   "Return the source of R, built on first use."
   (or (oref r repo-source)
@@ -586,6 +592,12 @@ reads the slot."
    (group :initarg :group :initform nil)
    (repo-source :initform nil))
   "A directory whose regular files mirror a directory of a repository.")
+
+(cl-defmethod monk-resource-network-hosts ((r monk-repo-tree-resource))
+  "The repository host when the file comes from a URL; a checkout is local."
+  (delete-dups (append (cl-call-next-method)
+                       (delq nil (list (and (oref r repo) (not (oref r checkout))
+                                            (monk-url-host (oref r repo))))))))
 
 (cl-defmethod monk-repo--source-of ((r monk-repo-tree-resource))
   (or (oref r repo-source)
