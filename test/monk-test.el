@@ -5837,6 +5837,42 @@ and sees no host in a local path."
   (should-not (monk-url-host "./rel"))
   (should-not (monk-url-host "")))
 
+(ert-deftest monk-test-network-ssh-alias-resolves-through-its-hostname ()
+  "A name that is an ssh alias is resolved by its HostName, so a short work
+alias is online when its real host is; a name ssh does not know is itself;
+an invalid name and a missing ssh fall back to the name unchanged.  The
+ssh config is a throwaway file passed with -F, never the user's own."
+  (skip-unless (executable-find "ssh"))
+  (monk-test-with-tmpdir dir
+    (let ((config (concat dir "ssh_config")) (resolved nil))
+      (with-temp-file config (insert "Host work-box
+  HostName box.example.org
+"))
+      (cl-letf* ((real (symbol-function 'call-process))
+                 ((symbol-function 'call-process)
+                  (lambda (program &rest args)
+                    (if (and (equal program monk-network-ssh-program) (equal (nth 3 args) "-G"))
+                        (apply real program (nth 0 args) (nth 1 args) (nth 2 args) "-F" config (nthcdr 3 args))
+                      (apply real program args))))
+                 ((symbol-function 'monk-network-resolve-p)
+                  (lambda (host) (push host resolved) (equal host "box.example.org"))))
+        (should (equal "box.example.org" (monk-network-ssh-hostname "work-box")))
+        (should (equal "plain.example" (monk-network-ssh-hostname "plain.example")))
+        (should (equal "bad name" (monk-network-ssh-hostname "bad name")))
+        ;; the alias is online through its real host, and that is what was looked up
+        (should (monk-network-host-reachable-p "work-box"))
+        (should (equal '("box.example.org") resolved))
+        ;; an alias whose HostName is loopback is never offline, no lookup
+        (with-temp-file config (insert "Host here
+  HostName 127.0.0.1
+"))
+        (setq resolved nil)
+        (should (monk-network-host-reachable-p "here"))
+        (should-not resolved))
+      ;; no ssh at all: the name stands
+      (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) nil)))
+        (should (equal "work-box" (monk-network-ssh-hostname "work-box")))))))
+
 (ert-deftest monk-test-network-hosts-per-class ()
   "Each class that reaches out names its hosts: git its remote, brew and the
 tap GitHub, rsync its remote sides, repo-file its URL but not a checkout;

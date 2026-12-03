@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-03.2"
+(defconst monk-build "2026-12-03.3"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -1937,7 +1937,8 @@ lookup is the fallback where neither exists."
   (let ((resolver (monk-network--resolver)))
     (if resolver
         (with-temp-buffer
-          (and (eql 0 (apply #'call-process (car resolver) nil t nil (append (cdr resolver) (list host))))
+          (and (eql 0 (let ((default-directory temporary-file-directory))
+                        (apply #'call-process (car resolver) nil t nil (append (cdr resolver) (list host)))))
                ;; dscacheutil exits 0 for an unknown name too, with no lines
                (string-match-p "[0-9a-f]" (buffer-string))
                t))
@@ -1946,15 +1947,43 @@ lookup is the fallback where neither exists."
                  (ignore-errors (network-lookup-address-info host 'ipv6)))
              t)))))
 
+(defconst monk-network-ssh-program "ssh"
+  "The ssh client `monk-network-ssh-hostname' asks about aliases.")
+
+(defun monk-network-ssh-hostname (name)
+  "Return the host NAME stands for in the ssh configuration, or NAME itself.
+`ssh -G NAME' prints the configuration ssh would use for NAME, its
+`hostname' line included: an alias from ~/.ssh/config comes back as
+the real host, anything else as itself.  No connection is made and
+no network is needed, so this runs before the lookup for every name
+that is not an IP address.  Without ssh, or when ssh refuses the
+name, NAME is returned unchanged."
+  (or (and (executable-find monk-network-ssh-program)
+           (string-match-p "\\`[A-Za-z0-9._-]+\\'" name)
+           (with-temp-buffer
+             ;; a caller may sit in a directory that is gone (a drive's
+             ;; throwaway home); the question needs none
+             (when (eql 0 (let ((default-directory temporary-file-directory))
+                            (call-process monk-network-ssh-program nil '(t nil) nil "-G" name)))
+               (goto-char (point-min))
+               (and (re-search-forward "^hostname \\(.+\\)$" nil t)
+                    (match-string 1)))))
+      name))
+
 (defun monk-network-host-reachable-p (host)
   "Return non-nil when HOST resolves from this Emacs; cached for the run.
 A name lookup is the cheapest question that tells a laptop off the
 network from one on it: it fails at once with no resolver, and a
-bare IP address passes without a query.  A host that resolves and
-then refuses a connection is the command's own failure to report."
+bare IP address passes without a query.  An ssh alias is resolved
+through its `HostName' first (`monk-network-ssh-hostname'), since
+the name itself is nothing the resolver knows.  A host that
+resolves and then refuses a connection is the command's own failure
+to report."
   (or (and (member host monk-network-local-hosts) t)
       (monk-with-run-cache (list 'network-host host)
-        (monk-network-resolve-p host))))
+        (let ((real (monk-network-ssh-hostname host)))
+          (or (and (member real monk-network-local-hosts) t)
+              (monk-network-resolve-p real))))))
 
 (defun monk-resource-offline-host (resource)
   "Return the first network host of RESOURCE that does not resolve, or nil.
