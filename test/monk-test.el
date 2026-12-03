@@ -5908,6 +5908,41 @@ local hosts never count as offline."
           (should (= 0 (monk-run-offline-count run)))
           (should-not (eq 'skipped (monk-test-status run (concat dir "clone")))))))))
 
+(ert-deftest monk-test-offline-stops-the-chain-after-the-dependency ()
+  "A chain converges up to its network dependency and not past it: what
+comes before runs, the offline resource is left alone, and everything that
+requires it skips with the host named.  Under `kept' the offline resource
+reads green but still does not satisfy its dependents."
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine)) (monk-log-level nil)
+           (policy (lambda (_m)
+                     (monk-directory (concat dir "before"))
+                     (monk-git (concat dir "clone") "https://github.com/a/b.git" :require (list (concat dir "before")))
+                     (monk-command "build" "true" :creates (concat dir "built") :require (list (concat dir "clone")))
+                     (monk-symlink (concat dir "link") (concat dir "built") :require '("build"))
+                     (monk-directory (concat dir "beside")))))
+      (cl-letf (((symbol-function 'monk-network-resolve-p) (lambda (_host) nil)))
+        (let ((run (monk-converge m policy :passes 1)))
+          (should (eq 'repaired (monk-test-status run (concat dir "before"))))
+          (should (eq 'repaired (monk-test-status run (concat dir "beside"))))
+          (should (eq 'skipped (monk-test-status run (concat dir "clone"))))
+          (should (eq 'skipped (monk-test-status run "build")))
+          (should (equal (format "offline: github.com does not resolve (require %s)" (concat dir "clone"))
+                         (monk-result-comment (monk-test-result run "build"))))
+          (should (eq 'skipped (monk-test-status run (concat dir "link"))))
+          ;; two links down, the path back is in the comment
+          (should (equal (format "offline: github.com does not resolve (require %s) (require build)" (concat dir "clone"))
+                         (monk-result-comment (monk-test-result run (concat dir "link")))))
+          ;; the whole chain behind the network counts as offline
+          (should (= 3 (monk-run-offline-count run)))
+          (should (monk-run-ok-p run)))
+        (let* ((monk-offline-policy 'kept)
+               (run (monk-converge m policy :passes 1)))
+          (should (eq 'kept (monk-test-status run (concat dir "clone"))))
+          (should (eq 'skipped (monk-test-status run "build")))
+          (should (string-match-p "offline: github.com" (monk-result-comment (monk-test-result run "build"))))
+          (should (eq 'skipped (monk-test-status run (concat dir "link")))))))))
+
 (ert-deftest monk-test-brew-update-skipped-offline ()
   "Off the network the brew class-init runs no `brew update' and logs one line;
 on it the update runs as before."
