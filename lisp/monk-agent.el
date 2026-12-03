@@ -537,8 +537,66 @@ Works before the agent serves its socket, which is the point."
     (message "Sent SIGUSR1 to the agent (pid %d); it reloads and converges now" pid)
     pid))
 
-(defvar monk-agent--policy-file-mtime nil
-  "Modification time of `monk-agent-policy-file' when it was last loaded.")
+(defvar monk-agent--policy-file-mtimes nil
+  "Alist of (FILE . MTIME) for every policy-side file, as last loaded.
+FILE is a `.el' under the policy file's directory that `load-history'
+knows and that is not a Monk library: the policy file and whatever
+it required, such as a site file with the resource lists.  Filled by
+`monk-agent--note-policy-files' and kept current by
+`monk-agent--reload-if-stale'.")
+
+(defun monk-agent--policy-directory ()
+  "Return the real directory of `monk-agent-policy-file', or nil."
+  (and monk-agent-policy-file
+       (file-name-as-directory (file-truename (file-name-directory monk-agent-policy-file)))))
+
+(defun monk-agent-policy-files ()
+  "Return every loaded policy-side file, in the order they first loaded.
+A file counts when `load-history' has it, it is a `.el' (or the `.el'
+beside the `.elc' that loaded), it sits under the policy file's
+directory, and it is not one of `monk-libraries'.  The order is the
+reload order: a site file the policy `require's finished loading
+before the policy file did, so it comes first and the policy sees
+its new definitions."
+  (let* ((directory (monk-agent--policy-directory))
+         (library-names (mapcar #'symbol-name monk-libraries))
+         (found nil))
+    (when directory
+      (dolist (entry load-history)
+        (let ((file (car entry)))
+          (when (stringp file)
+            (let* ((source (concat (file-name-sans-extension file) ".el"))
+                   (real (and (file-exists-p source) (file-truename source))))
+              (when (and real
+                         (string-prefix-p directory real)
+                         (not (member (file-name-base real) library-names))
+                         (not (member real found)))
+                (push real found))))))
+      ;; load-history is newest first, and each push put an older
+      ;; entry in front: FOUND is already oldest first
+      found)))
+
+(defun monk-agent--note-policy-files ()
+  "Record the mtimes of every policy-side file as of now.
+Called when the agent starts, after the policy loaded, so the first
+stale check compares against the loaded state and not against nil."
+  (setq monk-agent--policy-file-mtimes
+        (mapcar (lambda (file)
+                  (cons file (file-attribute-modification-time (file-attributes file))))
+                (monk-agent-policy-files))))
+
+(defun monk-agent--stale-policy-files ()
+  "Return the policy-side files edited since they were last loaded, in load order.
+A file the agent has no mtime for (it was `require'd by a later
+reload) is recorded now and not counted: it loaded moments ago."
+  (let ((stale nil))
+    (dolist (file (monk-agent-policy-files))
+      (let ((mtime (file-attribute-modification-time (file-attributes file)))
+            (known (assoc file monk-agent--policy-file-mtimes)))
+        (cond
+         ((null known) (push (cons file mtime) monk-agent--policy-file-mtimes))
+         ((time-less-p (cdr known) mtime) (push file stale)))))
+    (nreverse stale)))
 
 (declare-function monk-reload "monk-reload" (&optional verbose))
 
@@ -566,12 +624,7 @@ converge, with no restart.  `monk-reload' restarts the watch on the
 new code and clears the caches.  Return a short note for the run
 line, or nil when nothing was stale."
   (let* ((stale (monk-stale-libraries))
-         (policy monk-agent-policy-file)
-         (policy-mtime (and policy (file-exists-p policy)
-                            (file-attribute-modification-time (file-attributes policy))))
-         (policy-stale (and policy-mtime
-                            (or (null monk-agent--policy-file-mtime)
-                                (time-less-p monk-agent--policy-file-mtime policy-mtime))))
+         (policy-stale (monk-agent--stale-policy-files))
          (notes nil))
     (when stale
       (require 'monk-reload)
@@ -620,14 +673,19 @@ line, or nil when nothing was stale."
     (when (and (null monk-agent--server) (fboundp 'monk-agent-serve-local))
       (when (monk-agent-serve-local)
         (push "socket started" notes)))
-    (when policy-stale
+    ;; Policy-side files, in the order they first loaded: a site file
+    ;; before the policy file that requires it, so the policy sees the
+    ;; new definitions.  `load' of the file, not `require': the
+    ;; feature is already provided.
+    (dolist (file policy-stale)
       (condition-case err
-          (progn (load policy nil t)
-                 (setq monk-agent--policy-file-mtime policy-mtime)
-                 (push (format "reloaded policy %s" (file-name-nondirectory policy)) notes))
-        (error (monk-cli-print-line (format "%s policy reload failed: %s" (monk-cli--color "31" "monk-agent")
-                                            (error-message-string err)))
-               (push "policy reload FAILED" notes))))
+          (progn (load file nil t)
+                 (setf (alist-get file monk-agent--policy-file-mtimes nil nil #'equal)
+                       (file-attribute-modification-time (file-attributes file)))
+                 (push (format "reloaded policy %s" (file-name-nondirectory file)) notes))
+        (error (monk-cli-print-line (format "%s policy reload of %s failed: %s" (monk-cli--color "31" "monk-agent")
+                                            (file-name-nondirectory file) (error-message-string err)))
+               (push (format "policy reload of %s FAILED" (file-name-nondirectory file)) notes))))
     (and notes (string-join (nreverse notes) ", "))))
 
 ;;;; Loop
@@ -899,10 +957,8 @@ is already recorded."
         (when file
           (setq monk-agent-policy-file (concat (file-name-sans-extension file) ".el")))))
     (setq monk-agent--running t
-          monk-agent--machine m
-          monk-agent--policy-file-mtime
-          (and monk-agent-policy-file (file-exists-p monk-agent-policy-file)
-               (file-attribute-modification-time (file-attributes monk-agent-policy-file))))
+          monk-agent--machine m)
+    (monk-agent--note-policy-files)
     (monk-cli-enable)
     ;; In batch, SIGINT (C-c) raises `quit' out of `accept-process-output',
     ;; and SIGTERM runs `kill-emacs-hook'.  Both must end the loop, not
