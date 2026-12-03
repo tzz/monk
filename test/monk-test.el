@@ -1341,6 +1341,9 @@ and no mirror is made."
   (monk-test-with-tmpdir dir
     (let* ((home (concat dir "home/"))
            (process-environment (cons (concat monk-home-environment-variable "=" home) process-environment))
+           ;; the API is faked below the DNS probe: the test is about the
+           ;; calls, so the host counts as on the network
+           (monk-offline-policy 'fail)
            (monk-repo-prefer-api t)
            (monk-test-repo-api-calls nil)
            (headers-seen nil)
@@ -3284,7 +3287,9 @@ inside a walked tree is dropped, and ~ itself is never walked."
 (ert-deftest monk-test-rsync-unreachable-is-skipped-with-probe ()
   ":reachable turns a dead host into a skip; without it, rsync's 255 is a failure."
   (require 'monk-sync)
-  (let ((m (monk-test-machine)) (monk-log-level nil))
+  ;; `dead' resolves nowhere; this test is about the TCP probe and rsync's
+  ;; own 255, both below the DNS check, so the offline skip is off
+  (let ((m (monk-test-machine)) (monk-log-level nil) (monk-offline-policy 'fail))
     (cl-letf (((symbol-function 'monk-host-reachable-p) (lambda (&rest _) nil)))
       (let ((run (monk-converge m (lambda (_m) (monk-rsync "s" '("/x") "dead:x" :reachable "dead")) :passes 1)))
         (should (eq 'skipped (monk-test-status run "s")))
@@ -5814,6 +5819,135 @@ the run is not ok, and the exit code says 4."
     (should (equal "brew is not on this machine" (monk-result-comment (monk-test-result run "b"))))
     (should (eq 'skipped (monk-test-status run "a")))
     (should (monk-run-ok-p run))))
+
+;;;; Offline: resources that need the network
+
+(ert-deftest monk-test-url-host ()
+  "`monk-url-host' reads the host out of URLs, scp-style remotes, and bare names,
+and sees no host in a local path."
+  (should (equal "github.com" (monk-url-host "https://github.com/o/n.git")))
+  (should (equal "github.com" (monk-url-host "https://user:pw@github.com:443/o/n")))
+  (should (equal "git.sv.gnu.org" (monk-url-host "tzz@git.sv.gnu.org:/srv/git/emacs.git")))
+  (should (equal "host" (monk-url-host "host:path/x")))
+  (should (equal "host.example" (monk-url-host "rsync://host.example/module/")))
+  (should (equal "::1" (monk-url-host "http://[::1]:8080/")))
+  (should (equal "example.org" (monk-url-host "example.org")))
+  (should-not (monk-url-host "/tmp/origin.git"))
+  (should-not (monk-url-host "~/src/x"))
+  (should-not (monk-url-host "./rel"))
+  (should-not (monk-url-host "")))
+
+(ert-deftest monk-test-network-hosts-per-class ()
+  "Each class that reaches out names its hosts: git its remote, brew and the
+tap GitHub, rsync its remote sides, repo-file its URL but not a checkout;
+the :network key adds to every one and a local remote adds nothing."
+  (require 'monk-sync) (require 'monk-repo)
+  (should (equal '("github.com") (monk-resource-network-hosts (monk-git-resource :name "~/x" :repo "https://github.com/a/b.git"))))
+  (should (equal '("git.sv.gnu.org") (monk-resource-network-hosts (monk-git-resource :name "~/x" :repo "tzz@git.sv.gnu.org:/srv/git/emacs.git"))))
+  (should-not (monk-resource-network-hosts (monk-git-resource :name "~/x" :repo "/tmp/origin.git")))
+  (should (equal '("mirror.example" "github.com")
+                 (monk-resource-network-hosts (monk-git-resource :name "~/x" :repo "https://github.com/a/b.git" :network "mirror.example"))))
+  (should (equal '("github.com") (monk-resource-network-hosts (monk-brew-resource :name "b" :packages '("jq")))))
+  (should (equal '("github.com") (monk-resource-network-hosts (monk-brew-tap-resource :name "a/b"))))
+  (should (equal '("work.example") (monk-resource-network-hosts (monk-rsync-resource :name "s" :sources '("/x") :destination "work.example:dst"))))
+  (should (equal '("rs.example") (monk-resource-network-hosts (monk-rsync-resource :name "s" :sources '("rsync://rs.example/m/") :destination "/local"))))
+  (should-not (monk-resource-network-hosts (monk-rsync-resource :name "s" :sources '("/x") :destination "/y")))
+  (should (equal '("github.com") (monk-resource-network-hosts (monk-repo-file-resource :name "/tmp/f" :repo "https://github.com/o/n" :path "etc/conf"))))
+  (should-not (monk-resource-network-hosts (monk-repo-file-resource :name "/tmp/f" :repo "https://github.com/o/n" :checkout "/tmp/co" :path "etc/conf")))
+  (should (equal '("example.org") (monk-resource-network-hosts (monk-command-resource :name "c" :program "curl" :network "https://example.org/x"))))
+  (should-not (monk-resource-network-hosts (monk-directory-resource :name "/tmp/d"))))
+
+(ert-deftest monk-test-offline-policy-skip-kept-fail ()
+  "A resource whose host does not resolve is skipped with the host named
+\(default), reported kept under `kept', or left to fail under `fail';
+the summary counts offline resources apart; one lookup per host per run;
+local hosts never count as offline."
+  (require 'monk-cli)
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine)) (monk-log-level nil)
+           (lookups nil)
+           (policy (lambda (_m)
+                     (monk-git (concat dir "clone") "https://github.com/a/b.git")
+                     (monk-command "fetch" "true" :network "example.org")
+                     (monk-command "local" "true" :network "localhost" :creates (concat dir "local-ran"))
+                     (monk-directory (concat dir "ok")))))
+      (cl-letf (((symbol-function 'monk-network-resolve-p)
+                 (lambda (host) (push host lookups) (not (member host '("github.com" "example.org"))))))
+        ;; skip (the default)
+        (let ((run (monk-converge m policy :passes 1)))
+          (should (eq 'skipped (monk-test-status run (concat dir "clone"))))
+          (should (equal "offline: github.com does not resolve" (monk-result-comment (monk-test-result run (concat dir "clone")))))
+          (should (eq 'skipped (monk-test-status run "fetch")))
+          ;; localhost is never offline: the command ran (`true' leaves no file, so it stays due)
+          (should-not (eq 'skipped (monk-test-status run "local")))
+          (should (eq 'repaired (monk-test-status run (concat dir "ok"))))
+          (should (= 2 (monk-run-offline-count run)))
+          (should (monk-run-ok-p run))
+          (should (string-match-p "offline: 2" (monk-cli-summary-line run)))
+          ;; github.com, example.org: once each, localhost never asked
+          (should (equal '("example.org" "github.com") (sort (copy-sequence lookups) #'string<))))
+        ;; kept
+        (setq lookups nil)
+        (let* ((monk-offline-policy 'kept)
+               (run (monk-converge m policy :passes 1)))
+          (should (eq 'kept (monk-test-status run (concat dir "clone"))))
+          (should (equal "offline: github.com does not resolve" (monk-result-comment (monk-test-result run (concat dir "clone")))))
+          (should (= 2 (monk-run-offline-count run)))
+          (should (string-match-p "offline: 2" (monk-cli-summary-line run))))
+        ;; fail: no lookup at all, the command runs and fails on its own
+        (setq lookups nil)
+        (let* ((monk-offline-policy 'fail)
+               (run (cl-letf (((symbol-function 'monk-exec)
+                               (lambda (_m program &rest args)
+                                 (if (equal program vc-git-program)
+                                     (monk-exec-create :exit-code 128 :output "fatal: unable to access: Could not resolve host: github.com")
+                                   (ignore args)
+                                   (monk-exec-create :exit-code 0 :output "")))))
+                      (monk-converge m policy :passes 1))))
+          (should-not lookups)
+          (should (= 0 (monk-run-offline-count run)))
+          (should-not (eq 'skipped (monk-test-status run (concat dir "clone")))))))))
+
+(ert-deftest monk-test-brew-update-skipped-offline ()
+  "Off the network the brew class-init runs no `brew update' and logs one line;
+on it the update runs as before."
+  (let ((m (monk-test-machine)) (monk-log-level nil) (calls nil))
+    (cl-letf (((symbol-function 'monk-exec)
+               (lambda (_m program &rest args) (push (cons program (seq-take-while #'stringp args)) calls)
+                 (monk-exec-create :exit-code 0 :output "")))
+              ((symbol-function 'monk-network-resolve-p) (lambda (_host) nil)))
+      (should-not (monk-resource-class-init (monk-brew-resource :name "b" :packages '("jq")) m))
+      (should-not calls))
+    (cl-letf (((symbol-function 'monk-exec)
+               (lambda (_m program &rest args) (push (cons program (seq-take-while #'stringp args)) calls)
+                 (monk-exec-create :exit-code 0 :output "")))
+              ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
+      (should (equal "brew update" (monk-resource-class-init (monk-brew-resource :name "b" :packages '("jq")) m)))
+      (should (equal '(("brew" "update" "--quiet")) calls)))))
+
+(ert-deftest monk-test-offline-batch-and-aggregate-paths ()
+  "Offline applies to a git checkout in a parallel batch and to an aggregated
+brew set alike: neither runs a command, each member gets the reason."
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine)) (monk-log-level nil) (calls nil)
+           (clones (mapcar (lambda (n) (concat dir (format "c%d" n))) '(1 2 3))))
+      (cl-letf (((symbol-function 'monk-network-resolve-p) (lambda (_host) nil))
+                ((symbol-function 'monk-exec)
+                 (lambda (_m program &rest args) (push (cons program (seq-take-while #'stringp args)) calls)
+                   (monk-exec-create :exit-code 0 :output ""))))
+        (let ((run (monk-converge m (lambda (_m)
+                                      (dolist (c clones) (monk-git c "https://github.com/a/b.git"))
+                                      (monk-brew "one" '("jq") :classes nil)
+                                      (monk-brew "two" '("rg") :classes nil))
+                                 :passes 1)))
+          (dolist (c clones)
+            (should (eq 'skipped (monk-test-status run c)))
+            (should (equal "offline: github.com does not resolve" (monk-result-comment (monk-test-result run c)))))
+          (should (eq 'skipped (monk-test-status run "one")))
+          (should (eq 'skipped (monk-test-status run "two")))
+          (should (= 5 (monk-run-offline-count run)))
+          ;; brew's availability probe (command -v) is the only thing that ran
+          (should-not (seq-find (lambda (c) (member (car c) (list vc-git-program "brew"))) calls)))))))
 
 (ert-deftest monk-test-mock-run-calls-nothing ()
   "A mock run orders the graph and evaluates requisites without touching the host."

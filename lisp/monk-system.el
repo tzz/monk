@@ -211,6 +211,11 @@ When stale tracking refs block the fetch, prune origin and fetch once more."
      (monk--git r m "remote" "prune" "origin")
      (monk--git r m "fetch" "--quiet" "origin"))))
 
+(cl-defmethod monk-resource-network-hosts ((r monk-git-resource))
+  "The remote's host, with whatever the policy listed."
+  (delete-dups (append (cl-call-next-method)
+                       (delq nil (list (monk-url-host (oref r repo)))))))
+
 (cl-defmethod monk-check ((r monk-git-resource) (m monk-machine))
   (let ((full (monk-machine-path m (oref r name) (oref r sudo)))
         (branch (or (oref r branch) monk-git-default-branch)))
