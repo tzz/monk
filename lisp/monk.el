@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-03.1"
+(defconst monk-build "2026-12-03.2"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -2700,12 +2700,31 @@ other node is deselected and will be skipped.  Return the selected."
                (t (monk-machine-in-group-p m scope))))))
      nodes)))
 
+(defun monk--offline-through (comment kind name)
+  "Return offline COMMENT extended with the KIND NAME requisite it came through.
+`offline: H does not resolve' becomes `offline: H does not resolve
+\(require NAME)'; a comment that already names a chain gets the new
+link appended, oldest first, so a reader sees the path back to the
+resource that needed the network."
+  (format "%s (%s %s)" comment kind name))
+
+(defun monk-result-offline-p (result)
+  "Return non-nil when RESULT was left alone because a host did not resolve.
+Skipped or kept, per `monk-offline-policy'; the comment says so."
+  (let ((comment (monk-result-comment result)))
+    (and (stringp comment)
+         (string-prefix-p (substring monk-skip-offline-format 0 (string-match-p "%s" monk-skip-offline-format))
+                          comment))))
+
 (defun monk--result-satisfies-p (result degree)
   "Return non-nil when RESULT holds to at least DEGREE.
 A node left out of a partial run counts as satisfied: the run that
 selected the changed resources did not select this one because
-nothing it owns changed."
+nothing it owns changed.  A node left alone as offline never does,
+whatever its status says: the chain behind a network dependency
+converges up to it and not past it, under `kept' as under `skip'."
   (and result
+       (not (monk-result-offline-p result))
        (or (memq (monk-result-status result)
                  (list monk-status-kept monk-status-repaired monk-status-would-repair))
            (equal (monk-result-comment result) monk-skip-not-selected)
@@ -2785,10 +2804,20 @@ action runs once after the run converged."
           (let ((targets (monk--nodes-for-ref ref node nodes)))
             (unless (monk--ref-satisfied-p ref targets)
               (throw 'done (setq verdict 'skip
-                                 detail (let ((dark (monk--unreachable-ref node nodes)))
-                                          (if dark
-                                              (format "%s %s: %s is unreachable" kind (monk-ref-name ref) dark)
-                                            (format "%s %s not satisfied" kind (monk-ref-name ref)))))))
+                                 detail (let ((dark (monk--unreachable-ref node nodes))
+                                              (offline (seq-find (lambda (n) (and (monk-node-result n)
+                                                                                  (monk-result-offline-p (monk-node-result n))))
+                                                                 targets)))
+                                          (cond
+                                           (dark (format "%s %s: %s is unreachable" kind (monk-ref-name ref) dark))
+                                           ;; the dependency sits behind the network, at any
+                                           ;; distance: the comment keeps the `offline:' head so
+                                           ;; the next link down the chain reads it too, and
+                                           ;; names the requisite this one waited on
+                                           (offline (monk--offline-through
+                                                     (monk-result-comment (monk-node-result offline))
+                                                     kind (monk-ref-name ref)))
+                                           (t (format "%s %s not satisfied" kind (monk-ref-name ref))))))))
             (when (and (eq kind 'watch) (monk--ref-changed-p targets))
               (setq verdict 'watch
                     detail (format "watch %s changed" (monk-ref-name ref)))))))
@@ -4306,12 +4335,9 @@ the report shows them elsewhere."
 Those carry a `monk-skip-offline-format' comment: a host they need did
 not resolve, per `monk-offline-policy'.  Both the skipped and the kept
 form count, so the line reads the same whichever policy is on."
-  (let ((prefix (substring monk-skip-offline-format 0 (string-match-p "%s" monk-skip-offline-format))))
-    (seq-count (lambda (r) (and (memq (monk-result-status r) (list monk-status-skipped monk-status-kept))
-                                (stringp (monk-result-comment r))
-                                (string-prefix-p prefix (monk-result-comment r))
-                                (or (null machine) (equal (monk-result-machine r) machine))))
-               (monk-run-results run))))
+  (seq-count (lambda (r) (and (monk-result-offline-p r)
+                              (or (null machine) (equal (monk-result-machine r) machine))))
+             (monk-run-results run)))
 
 (defun monk-run-unselected-count (run &optional machine)
   "Return how many results of RUN, or of MACHINE, a partial run left out.
