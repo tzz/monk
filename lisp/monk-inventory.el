@@ -847,6 +847,15 @@ while inventories are written in lower case."
   (let ((name (format "%s" name)))
     (seq-find (lambda (m) (string-equal-ignore-case (oref m name) name)) monk-inventory)))
 
+(defun monk-inventory-find-by-address (address)
+  "Return the inventory machine reached at ADDRESS, or nil.
+ADDRESS is matched against each machine's `address' and, for one
+with no address, its name; case does not count.  For the network
+probe, which knows a host and wants its inventory `domain'."
+  (let ((address (format "%s" address)))
+    (seq-find (lambda (m) (string-equal-ignore-case (or (oref m address) (oref m name)) address))
+              monk-inventory)))
+
 (defun monk-inventory--unknown-local-host-message (host)
   "Return the error text for HOST, this machine, missing from the inventory.
 Names where the inventory was read from, the directory and the

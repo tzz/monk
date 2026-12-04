@@ -524,7 +524,7 @@ under MONK_HOME."
   "The repository host when the file comes from a URL; a checkout is local."
   (delete-dups (append (cl-call-next-method)
                        (delq nil (list (and (oref r repo) (not (oref r checkout))
-                                            (monk-url-host (oref r repo))))))))
+                                            (monk-url-endpoint (oref r repo))))))))
 
 (cl-defmethod monk-repo--source-of ((r monk-repo-file-resource))
   "Return the source of R, built on first use."
@@ -597,7 +597,7 @@ reads the slot."
   "The repository host when the file comes from a URL; a checkout is local."
   (delete-dups (append (cl-call-next-method)
                        (delq nil (list (and (oref r repo) (not (oref r checkout))
-                                            (monk-url-host (oref r repo))))))))
+                                            (monk-url-endpoint (oref r repo))))))))
 
 (cl-defmethod monk-repo--source-of ((r monk-repo-tree-resource))
   (or (oref r repo-source)
