@@ -2227,9 +2227,9 @@ per-host files; hand-written and YAML hosts are read-only from Monk."
       (oset foxy classes (monk-hard-classes foxy)))
     (monk-inventory-update (monk-inventory-tree-put-host monk-inventory-tree 'unix 'newbox))
     (should (= 4 (length monk-inventory)))
-    ;; the gathered facts survive; `domain' is derived from them on the rebuild
-    (should (equal monk-test-fake-facts (assq-delete-all 'domain (copy-alist (oref (monk-inventory-find 'foxy) facts)))))
-    (should (equal "testbox.local" (monk-machine-fact (monk-inventory-find 'foxy) 'domain)))
+    ;; the gathered facts survive as they were: a .local nodename derives no domain
+    (should (equal monk-test-fake-facts (oref (monk-inventory-find 'foxy) facts)))
+    (should-not (monk-machine-fact (monk-inventory-find 'foxy) 'domain))
     (should (memq 'linux (oref (monk-inventory-find 'foxy) classes)))
     (should-not (oref (monk-inventory-find 'newbox) facts))))
 
@@ -5100,7 +5100,7 @@ mark while a host with domain nil is never marked."
                                   (bare))))))
     (dolist (name '("box1" "box2" "pi" "alone" "short" "bare"))
       (let ((m (monk-inventory-find name)))
-        (oset m facts (if (equal name "short") '((kernel . "Linux") (nodename . "nas.home.arpa")) '((kernel . "Linux"))))
+        (oset m facts (if (equal name "short") '((kernel . "Linux") (nodename . "nas.storage.example")) '((kernel . "Linux"))))
         (oset m classes (monk-hard-classes m))))
     (should (equal "work-net" (monk-machine-domain (monk-inventory-find "box1"))))
     (should (equal "work-net" (monk-machine-domain (monk-inventory-find "box2"))))
@@ -5110,8 +5110,17 @@ mark while a host with domain nil is never marked."
     (should (memq 'domain_example_org (oref (monk-inventory-find "pi") classes)))
     (should-not (monk-machine-domain (monk-inventory-find "alone")))
     (should-not (monk-machine-fact (monk-inventory-find "alone") 'domain))
-    (should (equal "home.arpa" (monk-machine-domain (monk-inventory-find "short"))))
+    (should (equal "storage.example" (monk-machine-domain (monk-inventory-find "short"))))
     (should-not (monk-machine-domain (monk-inventory-find "bare")))
+    ;; mDNS and site-local names are nobody's domain: each such host stands alone
+    (let ((mac (monk-inventory-find "bare")))
+      (oset mac facts '((kernel . "Darwin") (nodename . "foxy.local")))
+      (should-not (monk-machine-domain mac)))
+    (should-not (monk-network-domain "foxy.local"))
+    (should-not (monk-network-domain "nas.home.arpa"))
+    (should-not (monk-network-domain "printer.lan"))
+    (should-not (monk-network-domain "db.internal"))
+    (should (equal "example.org" (monk-network-domain "LAN.Example.ORG")))
     ;; the probe asks the inventory first, then the name
     (should (equal "work-net" (monk-network-host-domain "box2")))
     (should (equal "work-net" (monk-network-host-domain "box1.corp.example")))
