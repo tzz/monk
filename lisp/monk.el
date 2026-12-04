@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-04.3"
+(defconst monk-build "2026-12-04.4"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -1544,8 +1544,9 @@ whole after one failed connect.")
 (cl-defmethod monk-machine-domain ((m monk-machine))
   "Return the domain of M per `monk-machine-domain-var', or nil.
 Auto takes the inventory address when it has a dot, else the
-`nodename' fact when that has one; a bare short name gives nil,
-since a guess from one label is no guess."
+`nodename' fact when that has one, through `monk-network-domain';
+a bare short name or a `.local' name gives nil, since neither says
+anything about a neighbour."
   (let ((setting (monk-machine-var m monk-machine-domain-var 'auto)))
     (cond
      ((null setting) nil)
@@ -2103,18 +2104,34 @@ for a site where a connect to a closed port raises an alarm."
 their hosts are up; the commands run and fail on their own as before.
 For machines inside a network that watches for port scans.")
 
+(defconst monk-network-no-domain-suffixes
+  '("local" "localhost" "localdomain" "internal" "lan" "home" "home.arpa" "arpa")
+  "Name suffixes under which hosts share no domain.
+`.local' is mDNS: `foxy.local' is whoever answers to foxy on this
+link, and two such names have nothing in common but the wire.  The
+others are site-local conventions of the same kind.  A host under
+one of these stands alone: it is probed on its own and never marks
+a neighbour down.")
+
 (defun monk-network-domain (host)
-  "Return the domain HOST belongs to, for marking a whole domain down at once.
+  "Return the domain HOST belongs to, or nil when it stands alone.
 The last two labels of a name (`github.com' for `api.github.com'),
 three under a two-letter country code whose second level is a short
 holder such as `co.uk', `com.au', `ac.jp' (`bbc.co.uk' for
-`www.bbc.co.uk').  A single label (a short work name) or an IP
-address is its own domain.  Coarse on purpose: one connect that
-fails inside a domain is reason enough not to try its neighbours."
-  (let* ((labels (split-string host "\\." t))
+`www.bbc.co.uk').  Nil for a single label (a short work name), an
+IP address, and a name under `monk-network-no-domain-suffixes',
+since none of those says anything about a neighbour.  Coarse on
+purpose otherwise: one connect that fails inside a domain is reason
+enough not to try the rest of it.  For marking a whole domain down
+at once in the offline probe, and the `auto' inventory domain."
+  (let* ((host (downcase host))
+         (labels (split-string host "\\." t))
          (n (length labels)))
     (cond
-     ((or (string-match-p "\\`[0-9.]+\\'" host) (string-match-p ":" host) (< n 2)) host)
+     ((or (string-match-p "\\`[0-9.]+\\'" host) (string-match-p ":" host) (< n 2)) nil)
+     ((seq-some (lambda (suffix) (or (equal host suffix) (string-suffix-p (concat "." suffix) host)))
+                monk-network-no-domain-suffixes)
+      nil)
      ((and (>= n 3)
            (= 2 (length (nth (1- n) labels)))
            (<= (length (nth (- n 2) labels)) 3))
