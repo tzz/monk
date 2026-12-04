@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-03.3"
+(defconst monk-build "2026-12-04.3"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -1530,9 +1530,37 @@ the probe costs one round trip.  Ansible's pkg_mgr and service_mgr."
   "Return a class symbol for STRING."
   (intern (downcase (replace-regexp-in-string "[^[:alnum:]]+" "_" string))))
 
+(defconst monk-machine-domain-var 'domain
+  "Inventory variable that names the domain a machine belongs to.
+`auto', the default, derives it from the machine's address, else from
+its `nodename' fact, through `monk-network-domain': `github.com' for
+`api.github.com'.  A string names it outright, for hosts that share a
+network without a DNS suffix, or whose suffix would guess wrong.  Nil
+means no domain: the machine stands alone.  A group may set it for
+every host in it.  The result is the `domain' fact and a class,
+`domain_github_com', and is what the offline probe marks down as a
+whole after one failed connect.")
+
+(cl-defmethod monk-machine-domain ((m monk-machine))
+  "Return the domain of M per `monk-machine-domain-var', or nil.
+Auto takes the inventory address when it has a dot, else the
+`nodename' fact when that has one; a bare short name gives nil,
+since a guess from one label is no guess."
+  (let ((setting (monk-machine-var m monk-machine-domain-var 'auto)))
+    (cond
+     ((null setting) nil)
+     ((stringp setting) setting)
+     (t (let ((name (seq-find (lambda (n) (and (stringp n) (string-match-p "\\." n)))
+                              (list (oref m address) (monk-machine-fact m 'nodename)))))
+          (and name (monk-network-domain name)))))))
+
 (cl-defmethod monk-hard-classes ((m monk-machine))
   "Return classes derived from the facts of M."
-  (let ((classes nil))
+  (let ((classes nil)
+        (domain (monk-machine-domain m)))
+    (when domain
+      (setf (alist-get 'domain (oref m facts)) domain)
+      (push (monk--class-symbol (concat "domain_" domain)) classes))
     (dolist (key '(kernel os-family distribution distribution-release arch pkg-mgr service-mgr))
       (let ((value (monk-machine-fact m key)))
         (when (and (stringp value) (not (string-empty-p value)))
@@ -1745,8 +1773,9 @@ usual way: a rebuild of the rpc server goes over ssh.")
 A string or a list of strings; a URL is reduced to its host.  Classes
 that reach out (git, brew, rsync) fill it from their own arguments
 through `monk-resource-network-hosts'; the policy sets it for a
-command that fetches.  When one of the hosts does not resolve, the
-resource is handled per `monk-offline-policy' instead of failing."))
+command that fetches.  When one of the hosts does not answer a TCP
+connect on its port, the resource is handled per
+`monk-offline-policy' instead of failing."))
   :abstract t
   :documentation "Base class.  Subclasses implement `monk-check' and `monk-repair'.")
 
@@ -1876,7 +1905,7 @@ Nil means the resource only re-checks.")
   nil)
 
 (defcustom monk-offline-policy 'skip
-  "What a resource does when a host it needs on the network does not resolve.
+  "What a resource does when a host it needs on the network does not answer.
 `skip': the resource is skipped with the host named, and the run
 summary counts it as offline; this is the default, since a laptop
 off the network has nothing to do for a checkout or a brew install.
@@ -1885,16 +1914,31 @@ that must stay green on a plane.  `fail': the old behaviour, the
 command runs and fails on its own."
   :type '(choice (const skip) (const kept) (const fail)))
 
-(defconst monk-skip-offline-format "offline: %s does not resolve"
-  "Skip comment for a resource whose network host is not reachable.")
+(defconst monk-skip-offline-format "offline: %s is not reachable (%s)"
+  "Skip comment for a resource whose network endpoint is not there.
+The arguments are the endpoint, HOST:PORT, and the probe's reason.")
+
+(defun monk-offline-comment (found)
+  "Return the skip comment for FOUND, (ENDPOINT . REASON) from the probe."
+  (format monk-skip-offline-format (car found) (cdr found)))
 
 (cl-defgeneric monk-resource-network-hosts (resource)
-  "Return the hosts RESOURCE needs on the network, a list of strings.
-The default is the `network' slot, each entry reduced to a host when
-it is a URL.  A class that reaches out from its own arguments adds
-theirs: git its remote, brew the Homebrew hosts, rsync its destination.
-The local machine itself is never listed; that is the transport's
-business.")
+  "Return the network endpoints RESOURCE needs, a list of HOST:PORT strings.
+The default is the `network' slot, each entry reduced to an endpoint
+by `monk-url-endpoint': a URL gives its host and the port of its
+scheme, a bare host gets `monk-network-default-port'.  A class that
+reaches out from its own arguments adds theirs: git its remote, brew
+the Homebrew hosts, rsync its destination.  The local machine itself
+is never listed; that is the transport's business.")
+
+(defconst monk-network-scheme-ports
+  '(("https" . 443) ("http" . 80) ("ssh" . 22) ("git" . 9418) ("rsync" . 873)
+    ("git+ssh" . 22) ("ssh+git" . 22) ("ftp" . 21))
+  "TCP port a URL scheme reaches when the URL names none.")
+
+(defconst monk-network-default-port 22
+  "TCP port for a host given without a scheme: `user@host:path' and bare names.
+Those are ssh in every use Monk has for them.")
 
 (defun monk-url-host (string)
   "Return the host in STRING: a URL, `user@host:path', or a bare host.
@@ -1908,13 +1952,52 @@ Nil for a local path or an empty string."
    ((or (string-prefix-p "/" string) (string-prefix-p "~" string) (string-prefix-p "." string)) nil)
    ((string-match-p "\\`[^/]+\\'" string) string)))
 
+(defun monk-url-port (string)
+  "Return the TCP port STRING, a URL or host spec, reaches; nil for no host.
+An explicit `:PORT' after the host wins; else the scheme's port from
+`monk-network-scheme-ports'; else `monk-network-default-port'."
+  (when (monk-url-host string)
+    (cond
+     ((string-match "\\`\\([a-zA-Z][a-zA-Z0-9+.-]*\\)://\\(?:[^/@]*@\\)?\\(?:\\[[^]]+\\]\\|[^/:]+\\):\\([0-9]+\\)" string)
+      (string-to-number (match-string 2 string)))
+     ((string-match "\\`\\([a-zA-Z][a-zA-Z0-9+.-]*\\)://" string)
+      (or (cdr (assoc (downcase (match-string 1 string)) monk-network-scheme-ports))
+          monk-network-default-port))
+     ;; a bare HOST:PORT, digits after the colon and nothing after them
+     ((string-match "\\`[^/@:]+:\\([0-9]+\\)\\'" string)
+      (string-to-number (match-string 1 string)))
+     (t monk-network-default-port))))
+
+(defun monk-url-endpoint (string &optional port)
+  "Return HOST:PORT for STRING, a URL or host spec, or nil for a local path.
+PORT overrides what the URL says."
+  (let ((host (monk-url-host string)))
+    (and host (format "%s:%d" host (or port (monk-url-port string))))))
+
+(defun monk-endpoint-host (endpoint)
+  "Return the host part of ENDPOINT, HOST:PORT."
+  (if (string-match "\\`\\(.*\\):\\([0-9]+\\)\\'" endpoint) (match-string 1 endpoint) endpoint))
+
+(defun monk-endpoint-port (endpoint)
+  "Return the port of ENDPOINT, HOST:PORT, else `monk-network-default-port'."
+  (if (string-match ":\\([0-9]+\\)\\'" endpoint)
+      (string-to-number (match-string 1 endpoint))
+    monk-network-default-port))
+
 (cl-defmethod monk-resource-network-hosts ((r monk-resource))
   (delete-dups
-   (delq nil (mapcar #'monk-url-host
+   (delq nil (mapcar #'monk-url-endpoint
                      (let ((n (oref r network))) (if (listp n) n (list n)))))))
 
 (defconst monk-network-local-hosts '("localhost" "127.0.0.1" "::1")
   "Hosts that are never offline.")
+
+(defcustom monk-network-connect-timeout 2.0
+  "Seconds the offline probe gives a TCP connect before calling the host away.
+Off the network a connect fails at once (no route, network
+unreachable), so the wait only happens for a host that drops packets
+silently, once per host per run."
+  :type 'number)
 
 (defconst monk-network-resolvers
   '(("getent" "ahosts") ("dscacheutil" "-q" "host" "-a" "name"))
@@ -1929,23 +2012,29 @@ first one found on the PATH is used.  glibc has `getent', macOS has
 
 (defun monk-network-resolve-p (host)
   "Return non-nil when HOST resolves, with no output on standard error.
+The first stage of the offline probe: free, and the one that tells a
+network with no working resolver.  It is not the last word, since
+macOS answers from its cache with the radio off; a connect follows.
 `network-lookup-address-info' reports a failed lookup through the C
 `message', which in batch writes to stderr past `inhibit-message';
 one such line per host per run would land above the agent's status
 line.  So a small resolver program answers first, and the Lisp
-lookup is the fallback where neither exists."
-  (let ((resolver (monk-network--resolver)))
-    (if resolver
-        (with-temp-buffer
-          (and (eql 0 (let ((default-directory temporary-file-directory))
-                        (apply #'call-process (car resolver) nil t nil (append (cdr resolver) (list host)))))
-               ;; dscacheutil exits 0 for an unknown name too, with no lines
-               (string-match-p "[0-9a-f]" (buffer-string))
-               t))
-      (let ((inhibit-message t))
-        (and (or (ignore-errors (network-lookup-address-info host 'ipv4))
-                 (ignore-errors (network-lookup-address-info host 'ipv6)))
-             t)))))
+lookup is the fallback where neither exists.  An IP address passes
+without a query."
+  (if (string-match-p "\\`[0-9.]+\\'\\|:.*:" host)
+      t
+    (let ((resolver (monk-network--resolver)))
+      (if resolver
+          (with-temp-buffer
+            (and (eql 0 (let ((default-directory temporary-file-directory))
+                          (apply #'call-process (car resolver) nil t nil (append (cdr resolver) (list host)))))
+                 ;; dscacheutil exits 0 for an unknown name too, with no lines
+                 (string-match-p "[0-9a-f]" (buffer-string))
+                 t))
+        (let ((inhibit-message t))
+          (and (or (ignore-errors (network-lookup-address-info host 'ipv4))
+                   (ignore-errors (network-lookup-address-info host 'ipv6)))
+               t))))))
 
 (defconst monk-network-ssh-program "ssh"
   "The ssh client `monk-network-ssh-hostname' asks about aliases.")
@@ -1955,7 +2044,7 @@ lookup is the fallback where neither exists."
 `ssh -G NAME' prints the configuration ssh would use for NAME, its
 `hostname' line included: an alias from ~/.ssh/config comes back as
 the real host, anything else as itself.  No connection is made and
-no network is needed, so this runs before the lookup for every name
+no network is needed, so this runs before the probe for every name
 that is not an IP address.  Without ssh, or when ssh refuses the
 name, NAME is returned unchanged."
   (or (and (executable-find monk-network-ssh-program)
@@ -1970,27 +2059,159 @@ name, NAME is returned unchanged."
                     (match-string 1)))))
       name))
 
-(defun monk-network-host-reachable-p (host)
-  "Return non-nil when HOST resolves from this Emacs; cached for the run.
-A name lookup is the cheapest question that tells a laptop off the
-network from one on it: it fails at once with no resolver, and a
-bare IP address passes without a query.  An ssh alias is resolved
-through its `HostName' first (`monk-network-ssh-hostname'), since
-the name itself is nothing the resolver knows.  A host that
-resolves and then refuses a connection is the command's own failure
-to report."
-  (or (and (member host monk-network-local-hosts) t)
-      (monk-with-run-cache (list 'network-host host)
-        (let ((real (monk-network-ssh-hostname host)))
-          (or (and (member real monk-network-local-hosts) t)
-              (monk-network-resolve-p real))))))
+(defun monk-network-connect-p (host port &optional timeout)
+  "Return non-nil when a TCP connect to HOST on PORT gets an answer.
+An answer is a connection or a refusal: both say the host is there.
+No route, network unreachable, a resolver that cannot answer, or
+silence for TIMEOUT seconds (`monk-network-connect-timeout') say it
+is not.  The connect is asynchronous, so other process output is
+served while it waits.  Nothing is sent on the connection."
+  (let ((timeout (or timeout monk-network-connect-timeout))
+        (outcome nil))
+    (condition-case nil
+        (let ((proc (make-network-process
+                     :name (format "monk-probe-%s" host)
+                     :host host :service port :nowait t :noquery t
+                     :sentinel (lambda (_p event) (setq outcome event)))))
+          (unwind-protect
+              (let ((deadline (+ (float-time) timeout)))
+                (while (and (eq (process-status proc) 'connect)
+                            (< (float-time) deadline))
+                  (accept-process-output nil 0.02))
+                (or (eq (process-status proc) 'open)
+                    ;; refused: something answered the SYN, the host is up
+                    (and (stringp outcome) (string-match-p "connection refused\\|code 111" outcome) t)))
+            (delete-process proc)))
+      ;; a lookup failure signals from make-network-process itself
+      (error nil))))
 
-(defun monk-resource-offline-host (resource)
-  "Return the first network host of RESOURCE that does not resolve, or nil.
-Nil also when `monk-offline-policy' is `fail', so the command runs."
+(defcustom monk-network-probe t
+  "How far the offline check goes before a resource that needs the network runs.
+t: the full probe, an ssh-alias map, a name lookup, and one TCP
+connect per domain per run.  `resolve': the lookup, never a connect;
+a resolver that answers from its cache with the radio off then goes
+unnoticed, but no packet leaves the machine.  nil: no probe at all,
+every host is assumed up and `monk-offline-policy' never applies;
+for a site where a connect to a closed port raises an alarm."
+  :type '(choice (const :tag "lookup and connect" t)
+                 (const :tag "lookup only" resolve)
+                 (const :tag "never" nil)))
+
+(defconst monk-network-probe-var 'probe
+  "Inventory variable that turns the probe off for a machine or a group.
+`(work :vars ((probe . nil)))': resources on those machines assume
+their hosts are up; the commands run and fail on their own as before.
+For machines inside a network that watches for port scans.")
+
+(defun monk-network-domain (host)
+  "Return the domain HOST belongs to, for marking a whole domain down at once.
+The last two labels of a name (`github.com' for `api.github.com'),
+three under a two-letter country code whose second level is a short
+holder such as `co.uk', `com.au', `ac.jp' (`bbc.co.uk' for
+`www.bbc.co.uk').  A single label (a short work name) or an IP
+address is its own domain.  Coarse on purpose: one connect that
+fails inside a domain is reason enough not to try its neighbours."
+  (let* ((labels (split-string host "\\." t))
+         (n (length labels)))
+    (cond
+     ((or (string-match-p "\\`[0-9.]+\\'" host) (string-match-p ":" host) (< n 2)) host)
+     ((and (>= n 3)
+           (= 2 (length (nth (1- n) labels)))
+           (<= (length (nth (- n 2) labels)) 3))
+      (string-join (last labels 3) "."))
+     (t (string-join (last labels 2) ".")))))
+
+(defun monk-network-up-p ()
+  "Return non-nil when the operating system has a default route; run-cached.
+With no route to anywhere there is nothing to probe: every network
+endpoint is offline without a packet sent.  `ip route show default'
+on Linux, `route -n get default' on macOS and the BSDs; where neither
+exists the answer is yes and the probe decides per host."
+  (monk-with-run-cache (list 'network-up)
+    (let ((default-directory temporary-file-directory))
+      (cond
+       ((executable-find "ip")
+        (with-temp-buffer
+          (and (eql 0 (call-process "ip" nil t nil "route" "show" "default"))
+               (string-match-p "default" (buffer-string))
+               t)))
+       ((executable-find "route")
+        (with-temp-buffer
+          (and (eql 0 (call-process "route" nil '(t nil) nil "-n" "get" "default"))
+               (string-match-p "gateway\\|interface" (buffer-string))
+               t)))
+       (t t)))))
+
+(declare-function monk-inventory-find-by-address "monk-inventory" (address))
+
+(defun monk-network-host-domain (host)
+  "Return the domain HOST is marked down with, or nil for a host that stands alone.
+An inventory machine with HOST as its address answers through
+`monk-machine-domain', so an explicit `domain' or a `domain' nil in
+the inventory wins; any other host goes by its name through
+`monk-network-domain'."
+  (let ((machine (and (fboundp 'monk-inventory-find-by-address)
+                      (monk-inventory-find-by-address host))))
+    (if machine (monk-machine-domain machine) (monk-network-domain host))))
+
+(defun monk-network--domain-down-key (host)
+  "Return the run-cache key under which HOST's domain is marked down, or nil.
+Nil for a host with no domain: nothing is marked and nothing is read."
+  (let ((domain (monk-network-host-domain host)))
+    (and domain (list 'network-domain-down domain))))
+
+(defun monk-network-probe-endpoint (endpoint)
+  "Return nil when ENDPOINT, HOST:PORT, is there, else why it is not.
+The answer is a string for the resource's comment and is cached for
+the run, so an endpoint is asked once.  Stages, each free or fast,
+the first no wins: no default route (`monk-network-up-p'); the
+host's domain already found down this run, so no second connect
+into it; an ssh alias mapped to its `HostName'; the name must
+resolve; and with `monk-network-probe' t, one TCP connect to the
+port must get an answer.  A host that answers and then fails the
+command is the command's own failure to report."
+  (let ((host (monk-endpoint-host endpoint))
+        (port (monk-endpoint-port endpoint)))
+    (if (member host monk-network-local-hosts)
+        nil
+      ;; the cache holds the reason string, or `up'; outside a run every
+      ;; call asks again, which only a test does
+      (let ((answer (or (monk-run-context-get (list 'network-host endpoint))
+                        (monk-run-context-put
+                         (list 'network-host endpoint)
+                         (let ((real (monk-network-ssh-hostname host)))
+                           (cond
+                            ((member real monk-network-local-hosts) 'up)
+                            ((not (monk-network-up-p)) "no default route")
+                            ((let ((key (monk-network--domain-down-key real)))
+                               (and key (monk-run-context-get key)))
+                             (format "%s found down this run, not probed" (monk-network-host-domain real)))
+                            ((not (monk-network-resolve-p real)) (format "%s does not resolve" real))
+                            ((and (eq monk-network-probe t) (not (monk-network-connect-p real port)))
+                             (let ((key (monk-network--domain-down-key real)))
+                               (when key (monk-run-context-put key t)))
+                             (format "%s:%d does not answer" real port))
+                            (t 'up)))))))
+        (and (stringp answer) answer)))))
+
+(defun monk-network-host-reachable-p (endpoint)
+  "Return non-nil when ENDPOINT, HOST:PORT, is there.
+See `monk-network-probe-endpoint'."
+  (null (monk-network-probe-endpoint endpoint)))
+
+(defun monk-resource-offline-host (resource &optional machine)
+  "Return the first network endpoint of RESOURCE that is not there, or nil.
+The value is (ENDPOINT . REASON).  Nil when `monk-offline-policy' is
+`fail', when `monk-network-probe' is nil, or when MACHINE's
+inventory says `probe' nil: the command then runs on its own."
   (and (not (eq monk-offline-policy 'fail))
-       (seq-find (lambda (host) (not (monk-network-host-reachable-p host)))
-                 (monk-resource-network-hosts resource))))
+       monk-network-probe
+       (or (null machine) (monk-machine-var machine monk-network-probe-var t))
+       (catch 'found
+         (dolist (endpoint (monk-resource-network-hosts resource))
+           (let ((reason (monk-network-probe-endpoint endpoint)))
+             (when reason (throw 'found (cons endpoint reason)))))
+         nil)))
 
 (cl-defgeneric monk-resource-available-p (resource machine)
   "Return nil when RESOURCE can run on MACHINE, else a reason string.
@@ -2731,7 +2952,7 @@ other node is deselected and will be skipped.  Return the selected."
 
 (defun monk--offline-through (comment kind name)
   "Return offline COMMENT extended with the KIND NAME requisite it came through.
-`offline: H does not resolve' becomes `offline: H does not resolve
+`offline: H is not reachable' becomes `offline: H is not reachable
 \(require NAME)'; a comment that already names a chain gets the new
 link appended, oldest first, so a reader sees the path back to the
 resource that needed the network."
@@ -2742,8 +2963,7 @@ resource that needed the network."
 Skipped or kept, per `monk-offline-policy'; the comment says so."
   (let ((comment (monk-result-comment result)))
     (and (stringp comment)
-         (string-prefix-p (substring monk-skip-offline-format 0 (string-match-p "%s" monk-skip-offline-format))
-                          comment))))
+         (string-prefix-p "offline: " comment))))
 
 (defun monk--result-satisfies-p (result degree)
   "Return non-nil when RESULT holds to at least DEGREE.
@@ -3066,11 +3286,11 @@ execution model."
                                          ;; before its check, so no `git' or `brew'
                                          ;; runs to fail on a closed network.
                                          (and (not mock) (not dark)
-                                              (let ((host (monk-resource-offline-host resource)))
-                                                (and host
+                                              (let ((found (monk-resource-offline-host resource machine)))
+                                                (and found
                                                      (if (eq monk-offline-policy 'kept)
-                                                         (progn (setq offline host) nil)
-                                                       (format monk-skip-offline-format host)))))))))
+                                                         (progn (setq offline found) nil)
+                                                       (monk-offline-comment found)))))))))
                    (cond
                     (dark (cons 'unreachable dark))
                     ((not (monk-node-selected node))
@@ -3093,7 +3313,7 @@ execution model."
        ;; `monk-offline-policy' kept: green, with the host in the comment
        ((eq verdict 'offline)
         (setf (monk-result-status result) monk-status-kept
-              (monk-result-comment result) (format monk-skip-offline-format detail)))
+              (monk-result-comment result) (monk-offline-comment detail)))
        ((eq verdict 'mock)
         (setf (monk-result-status result) monk-status-kept
               (monk-result-degree result) monk-degree-satisfied
@@ -3420,9 +3640,9 @@ With DRY-RUN, report only."
            (unavailable (and (not mock) (monk-resource-available-p aggregate m)))
            ;; the merged resource's hosts are its members' hosts; off the
            ;; network every member is skipped (or kept) with the same reason
-           (offline-host (and (not mock) (not unavailable) (monk-resource-offline-host aggregate)))
+           (offline-host (and (not mock) (not unavailable) (monk-resource-offline-host aggregate m)))
            (offline-kept (and offline-host (eq monk-offline-policy 'kept)))
-           (offline-skip (and offline-host (not offline-kept) (format monk-skip-offline-format offline-host)))
+           (offline-skip (and offline-host (not offline-kept) (monk-offline-comment offline-host)))
            (skips (mapcar (lambda (node)
                             (or (and (not (monk-node-selected node)) monk-skip-not-selected)
                                 (monk-resource-skip-reason (monk-node-resource node) m)
@@ -3441,7 +3661,7 @@ With DRY-RUN, report only."
        (mock (setf (monk-result-status aggregate-result) monk-status-kept
                    (monk-result-comment aggregate-result) monk-comment-mocked))
        (offline-kept (setf (monk-result-status aggregate-result) monk-status-kept
-                           (monk-result-comment aggregate-result) (format monk-skip-offline-format offline-host)))
+                           (monk-result-comment aggregate-result) (monk-offline-comment offline-host)))
        (t
         (monk--class-init-once aggregate m)
         (monk--run-node-once aggregate m aggregate-result 'run nil dry-run)

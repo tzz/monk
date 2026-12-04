@@ -212,9 +212,11 @@ When stale tracking refs block the fetch, prune origin and fetch once more."
      (monk--git r m "fetch" "--quiet" "origin"))))
 
 (cl-defmethod monk-resource-network-hosts ((r monk-git-resource))
-  "The remote's host, with whatever the policy listed."
+  "The remote's endpoint, with whatever the policy listed.
+https and git URLs carry their scheme's port; `user@host:path' and
+`ssh://' are port 22."
   (delete-dups (append (cl-call-next-method)
-                       (delq nil (list (monk-url-host (oref r repo)))))))
+                       (delq nil (list (monk-url-endpoint (oref r repo)))))))
 
 (cl-defmethod monk-check ((r monk-git-resource) (m monk-machine))
   (let ((full (monk-machine-path m (oref r name) (oref r sudo)))

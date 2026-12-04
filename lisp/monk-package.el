@@ -288,10 +288,10 @@ line.  Brew prints a lot; the reason is in those.  Capped at four."
   (format "exit %d: %s" (monk-exec-exit-code exec)
           (monk--brew-failure-summary-string (monk-exec-output exec))))
 
-(defconst monk-brew-network-hosts '("github.com")
-  "Hosts Homebrew reaches for `brew update' and for taps and bottles.
-Formulae come from GitHub; a Mac that cannot resolve it is off the
-network as far as brew is concerned.")
+(defconst monk-brew-network-hosts '("github.com:443")
+  "Endpoints Homebrew reaches for `brew update' and for taps and bottles.
+Formulae come from GitHub over https; a Mac that cannot connect to
+it is off the network as far as brew is concerned.")
 
 (cl-defmethod monk-resource-network-hosts ((_r monk-brew-resource))
   (delete-dups (append (cl-call-next-method) monk-brew-network-hosts)))
@@ -301,9 +301,9 @@ network as far as brew is concerned.")
 A failed update is logged with brew's own error lines, and installs
 go on against the taps as they are.  Off the network (a brew host does
 not resolve) the update is not tried and one quiet line says so."
-  (let ((offline (monk-resource-offline-host r)))
+  (let ((offline (monk-resource-offline-host r m)))
     (if offline
-        (progn (monk-log 'info "%s: brew update skipped, offline (%s does not resolve)" (oref m name) offline)
+        (progn (monk-log 'info "%s: brew update skipped, %s" (oref m name) (monk-offline-comment offline))
                nil)
       (let ((exec (monk-exec m monk-brew-program "update" "--quiet")))
         (if (monk-exec-ok-p exec)

@@ -236,13 +236,13 @@ policy gets without `:transport') means `monk-rsync-default-transport'."))
   "A destination kept in step with sources through rsync.")
 
 (cl-defmethod monk-resource-network-hosts ((r monk-rsync-resource))
-  "Hosts of the remote sides, `host:path' or `rsync://host/', either way."
+  "Endpoints of the remote sides: `host:path' is ssh (22), `rsync://host/' is 873."
   (delete-dups
    (append (cl-call-next-method)
            (delq nil (mapcar (lambda (path)
                                (and (or (string-prefix-p "rsync://" path)
                                         (string-match-p "\\`[^/]+:" path))
-                                    (monk-url-host path)))
+                                    (monk-url-endpoint path)))
                              (cons (oref r destination) (oref r sources)))))))
 
 (cl-defmethod monk-resource-available-p ((r monk-rsync-resource) (m monk-machine))

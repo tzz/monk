@@ -1037,14 +1037,16 @@ so `~' in the policy lands there."
            (cons (eq monk-status-skipped (monk-result-status (monk-run-result run '("drive" . "tools")))) "not skipped")
            (cons (equal "brew is not on this machine" (monk-result-comment (monk-run-result run '("drive" . "tools"))))
                  (format "comment %S" (monk-result-comment (monk-run-result run '("drive" . "tools")))))))))
-    (monk-testdrive--step "salt" "offline: a resource whose host does not resolve is skipped, not failed"
-      ;; the resolver is faked: the drive must not depend on the network
+    (monk-testdrive--step "salt" "offline: a resource whose host does not answer is skipped, not failed"
+      ;; the probe is faked: the drive must not depend on the network
       (let* ((seen nil)
-             (run (cl-letf (((symbol-function 'monk-network-resolve-p)
-                             (lambda (host) (push host seen) (not (equal host "dark.invalid")))))
+             (run (cl-letf (((symbol-function 'monk-network-up-p) (lambda () t))
+                            ((symbol-function 'monk-network-resolve-p) (lambda (_host) t))
+                            ((symbol-function 'monk-network-connect-p)
+                             (lambda (host _port &optional _timeout) (push host seen) (not (equal host "dark.invalid")))))
                     (monk-converge m (lambda (_m)
                                        (monk-git "~/offline-clone" "https://dark.invalid/o/n.git")
-                                       (monk-command "fetch" "true" :network "dark.invalid" :creates "~/offline-fetched")
+                                       (monk-command "fetch" "true" :network "https://dark.invalid/" :creates "~/offline-fetched")
                                        ;; the chain behind the network: converges up to the clone, not past it
                                        (monk-directory "~/offline-after" :require '("~/offline-clone"))
                                        (monk-directory "~/offline-ok"))
@@ -1053,11 +1055,11 @@ so `~' in the policy lands there."
              (after (monk-run-result run '("drive" . "~/offline-after"))))
         (monk-testdrive--checks
          (cons (eq monk-status-skipped (monk-result-status clone)) (format "clone %S" (monk-result-status clone)))
-         (cons (equal "offline: dark.invalid does not resolve" (monk-result-comment clone))
+         (cons (equal "offline: dark.invalid:443 is not reachable (dark.invalid:443 does not answer)" (monk-result-comment clone))
                (format "comment %S" (monk-result-comment clone)))
          (cons (eq monk-status-skipped (monk-result-status (monk-run-result run '("drive" . "fetch")))) "command not skipped")
          (cons (eq monk-status-skipped (monk-result-status after)) (format "after the clone: %S" (monk-result-status after)))
-         (cons (equal "offline: dark.invalid does not resolve (require ~/offline-clone)" (monk-result-comment after))
+         (cons (equal "offline: dark.invalid:443 is not reachable (dark.invalid:443 does not answer) (require ~/offline-clone)" (monk-result-comment after))
                (format "after comment %S" (monk-result-comment after)))
          (cons (not (file-directory-p (monk-testdrive--path "offline-after"))) "the dependent ran anyway")
          (cons (eq monk-status-repaired (monk-result-status (monk-run-result run '("drive" . "~/offline-ok")))) "local work stopped")
@@ -1740,6 +1742,18 @@ let-bound away."
                "state and hold reach every subclass")
          (cons (cl-every (lambda (r) (= 1 (monk-parallel-limit r m))) compiled)
                "every manager runs one set at a time"))))
+    (monk-testdrive--step "facts" "the inventory domain: auto from the address, a group's string, or nil"
+      (let ((monk-inventory nil) (monk-inventory-derived nil))
+        (monk-inventory-define '(w :children ((work :vars ((domain . "work-net")) :hosts ((b1 :address "b1.corp.example") (b2)))
+                                              (home :hosts ((pi :address "pi.lan.example.org") (solo :address "solo.example.net" :vars ((domain . nil))))))))
+        (dolist (n '("b1" "b2" "pi" "solo"))
+          (let ((x (monk-inventory-find n))) (oset x facts '((kernel . "Linux"))) (oset x classes (monk-hard-classes x))))
+        (monk-testdrive--checks
+         (cons (equal "work-net" (monk-machine-domain (monk-inventory-find "b2"))) "group string not inherited")
+         (cons (memq 'domain_work_net (oref (monk-inventory-find "b1") classes)) "no domain class")
+         (cons (equal "example.org" (monk-machine-domain (monk-inventory-find "pi"))) "auto from the address")
+         (cons (null (monk-machine-domain (monk-inventory-find "solo"))) "nil did not stand alone")
+         (cons (equal "work-net" (monk-network-host-domain "b1.corp.example")) "probe did not read the inventory"))))
     (monk-testdrive--step "facts" "derived groups follow the facts"
       (let ((monk-inventory nil) (monk-inventory-derived nil))
         (monk-inventory-define '(w :hosts ((a) (b))))

@@ -2227,7 +2227,9 @@ per-host files; hand-written and YAML hosts are read-only from Monk."
       (oset foxy classes (monk-hard-classes foxy)))
     (monk-inventory-update (monk-inventory-tree-put-host monk-inventory-tree 'unix 'newbox))
     (should (= 4 (length monk-inventory)))
-    (should (equal monk-test-fake-facts (oref (monk-inventory-find 'foxy) facts)))
+    ;; the gathered facts survive; `domain' is derived from them on the rebuild
+    (should (equal monk-test-fake-facts (assq-delete-all 'domain (copy-alist (oref (monk-inventory-find 'foxy) facts)))))
+    (should (equal "testbox.local" (monk-machine-fact (monk-inventory-find 'foxy) 'domain)))
     (should (memq 'linux (oref (monk-inventory-find 'foxy) classes)))
     (should-not (oref (monk-inventory-find 'newbox) facts))))
 
@@ -5081,6 +5083,55 @@ refuses to run from a side window."
     (cl-letf (((symbol-function 'monk-exec-string) (lambda (_m &rest _) "")))
       (should (equal '((pkg-mgr . nil) (service-mgr . nil)) (monk--probe-managers m))))))
 
+(ert-deftest monk-test-inventory-domain ()
+  "The `domain' inventory variable: auto (the default) derives it from a dotted
+address, else from the nodename fact, and a bare short name gives none; a
+string names it outright and a group's setting reaches every host in it;
+nil stands alone.  The result is the `domain' fact and a `domain_X' class,
+and the offline probe marks hosts down by it, so two work boxes share one
+mark while a host with domain nil is never marked."
+  (let ((monk-inventory nil) (monk-inventory-derived nil))
+    (monk-inventory-define
+     '(w :children ((work :vars ((domain . "work-net"))
+                          :hosts ((box1 :address "box1.corp.example") (box2 :address "box2")))
+                    (home :hosts ((pi :address "pi.lan.example.org")
+                                  (alone :address "alone.example.net" :vars ((domain . nil)))
+                                  (short :address "nas")
+                                  (bare))))))
+    (dolist (name '("box1" "box2" "pi" "alone" "short" "bare"))
+      (let ((m (monk-inventory-find name)))
+        (oset m facts (if (equal name "short") '((kernel . "Linux") (nodename . "nas.home.arpa")) '((kernel . "Linux"))))
+        (oset m classes (monk-hard-classes m))))
+    (should (equal "work-net" (monk-machine-domain (monk-inventory-find "box1"))))
+    (should (equal "work-net" (monk-machine-domain (monk-inventory-find "box2"))))
+    (should (memq 'domain_work_net (oref (monk-inventory-find "box2") classes)))
+    (should (equal "work-net" (monk-machine-fact (monk-inventory-find "box2") 'domain)))
+    (should (equal "example.org" (monk-machine-domain (monk-inventory-find "pi"))))
+    (should (memq 'domain_example_org (oref (monk-inventory-find "pi") classes)))
+    (should-not (monk-machine-domain (monk-inventory-find "alone")))
+    (should-not (monk-machine-fact (monk-inventory-find "alone") 'domain))
+    (should (equal "home.arpa" (monk-machine-domain (monk-inventory-find "short"))))
+    (should-not (monk-machine-domain (monk-inventory-find "bare")))
+    ;; the probe asks the inventory first, then the name
+    (should (equal "work-net" (monk-network-host-domain "box2")))
+    (should (equal "work-net" (monk-network-host-domain "box1.corp.example")))
+    (should-not (monk-network-host-domain "alone.example.net"))
+    (should (equal "github.com" (monk-network-host-domain "api.github.com")))
+    ;; one failed connect into work-net marks both boxes; alone is asked on its own
+    (let ((connects nil)
+          (monk--current-run (monk-run-create :machines nil)))
+      (cl-letf (((symbol-function 'monk-network-ssh-hostname) #'identity)
+                ((symbol-function 'monk-network-up-p) (lambda () t))
+                ((symbol-function 'monk-network-resolve-p) (lambda (_h) t))
+                ((symbol-function 'monk-network-connect-p) (lambda (host port &optional _) (push (cons host port) connects) nil)))
+        (should (equal "box1.corp.example:22 does not answer" (monk-network-probe-endpoint "box1.corp.example:22")))
+        (should (equal "work-net found down this run, not probed" (monk-network-probe-endpoint "box2:22")))
+        (should (= 1 (length connects)))
+        (should (equal "alone.example.net:443 does not answer" (monk-network-probe-endpoint "alone.example.net:443")))
+        ;; a second host with no domain is not covered by the first
+        (should (equal "alone.example.net:22 does not answer" (monk-network-probe-endpoint "alone.example.net:22")))
+        (should (= 3 (length connects)))))))
+
 (ert-deftest monk-test-derived-groups ()
   "monk-group and monk-keyed-groups put machines into groups from their facts."
   (let ((monk-inventory nil) (monk-inventory-derived nil))
@@ -5835,7 +5886,24 @@ and sees no host in a local path."
   (should-not (monk-url-host "/tmp/origin.git"))
   (should-not (monk-url-host "~/src/x"))
   (should-not (monk-url-host "./rel"))
-  (should-not (monk-url-host "")))
+  (should-not (monk-url-host ""))
+  ;; ports: explicit, by scheme, default 22 for bare and scp forms
+  (should (= 443 (monk-url-port "https://github.com/o/n.git")))
+  (should (= 8443 (monk-url-port "https://github.com:8443/o/n")))
+  (should (= 80 (monk-url-port "http://example.org/")))
+  (should (= 9418 (monk-url-port "git://git.example/repo")))
+  (should (= 873 (monk-url-port "rsync://host.example/module/")))
+  (should (= 22 (monk-url-port "ssh://host.example/repo")))
+  (should (= 22 (monk-url-port "tzz@git.sv.gnu.org:/srv/git/emacs.git")))
+  (should (= 22 (monk-url-port "example.org")))
+  (should (= 2222 (monk-url-port "example.org:2222")))
+  (should-not (monk-url-port "/tmp/x"))
+  (should (equal "github.com:443" (monk-url-endpoint "https://github.com/o/n.git")))
+  (should (equal "github.com:22" (monk-url-endpoint "https://github.com/o/n.git" 22)))
+  (should (equal "::1:8080" (monk-url-endpoint "http://[::1]:8080/")))
+  (should (equal "github.com" (monk-endpoint-host "github.com:443")))
+  (should (= 443 (monk-endpoint-port "github.com:443")))
+  (should (= 22 (monk-endpoint-port "github.com"))))
 
 (ert-deftest monk-test-network-ssh-alias-resolves-through-its-hostname ()
   "A name that is an ssh alias is resolved by its HostName, so a short work
@@ -5845,52 +5913,136 @@ ssh config is a throwaway file passed with -F, never the user's own."
   (skip-unless (executable-find "ssh"))
   (monk-test-with-tmpdir dir
     (let ((config (concat dir "ssh_config")) (resolved nil))
-      (with-temp-file config (insert "Host work-box
-  HostName box.example.org
-"))
+      (with-temp-file config (insert "Host work-box\n  HostName box.example.org\n"))
       (cl-letf* ((real (symbol-function 'call-process))
                  ((symbol-function 'call-process)
                   (lambda (program &rest args)
                     (if (and (equal program monk-network-ssh-program) (equal (nth 3 args) "-G"))
                         (apply real program (nth 0 args) (nth 1 args) (nth 2 args) "-F" config (nthcdr 3 args))
                       (apply real program args))))
-                 ((symbol-function 'monk-network-resolve-p)
-                  (lambda (host) (push host resolved) (equal host "box.example.org"))))
+                 ((symbol-function 'monk-network-up-p) (lambda () t))
+                 ((symbol-function 'monk-network-resolve-p) (lambda (host) (equal host "box.example.org")))
+                 ((symbol-function 'monk-network-connect-p)
+                  (lambda (host _port &optional _timeout) (push host resolved) (equal host "box.example.org"))))
         (should (equal "box.example.org" (monk-network-ssh-hostname "work-box")))
         (should (equal "plain.example" (monk-network-ssh-hostname "plain.example")))
         (should (equal "bad name" (monk-network-ssh-hostname "bad name")))
-        ;; the alias is online through its real host, and that is what was looked up
-        (should (monk-network-host-reachable-p "work-box"))
+        ;; the alias is online through its real host, and that is what was connected to
+        (should (monk-network-host-reachable-p "work-box:22"))
         (should (equal '("box.example.org") resolved))
-        ;; an alias whose HostName is loopback is never offline, no lookup
-        (with-temp-file config (insert "Host here
-  HostName 127.0.0.1
-"))
+        ;; an alias whose HostName is loopback is never offline, no connect
+        (with-temp-file config (insert "Host here\n  HostName 127.0.0.1\n"))
         (setq resolved nil)
-        (should (monk-network-host-reachable-p "here"))
+        (should (monk-network-host-reachable-p "here:22"))
         (should-not resolved))
       ;; no ssh at all: the name stands
       (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) nil)))
         (should (equal "work-box" (monk-network-ssh-hostname "work-box")))))))
+
+(ert-deftest monk-test-network-probe-stages ()
+  "The probe has three stages and stops at the first that says no: an ssh
+alias becomes its HostName, the name must resolve, the port must answer a
+connect.  A cached resolver with the radio off (macOS) passes stage two
+and fails stage three; a network with no resolver fails stage two and
+never connects; loopback and IP literals skip the lookup."
+  (let ((connects nil) (lookups nil)
+        ;; the cache and the domain marks live in the run context
+        (monk--current-run (monk-run-create :machines nil)))
+    (cl-letf (((symbol-function 'monk-network-ssh-hostname) (lambda (name) (if (equal name "work") "work.example.org" name)))
+              ((symbol-function 'monk-network-up-p) (lambda () t))
+              ((symbol-function 'monk-network-resolve-p)
+               (lambda (host) (push host lookups) (member host '("work.example.org" "cached.example" "other.cached.example" "far.example"))))
+              ((symbol-function 'monk-network-connect-p)
+               (lambda (host port &optional _timeout) (push (cons host port) connects) (equal host "work.example.org"))))
+      ;; alias -> real host -> resolves -> connects on 22
+      (should (monk-network-host-reachable-p "work:22"))
+      (should (equal '(("work.example.org" . 22)) connects))
+      ;; radio off: resolves from the cache, the connect fails: offline
+      (should-not (monk-network-host-reachable-p "cached.example:443"))
+      (should (equal '("cached.example" . 443) (car connects)))
+      ;; the same endpoint again: answered from the run cache, no second connect
+      (setq connects nil)
+      (should (equal "cached.example:443 does not answer" (monk-network-probe-endpoint "cached.example:443")))
+      (should-not connects)
+      ;; a neighbour in the same domain: not probed, the domain is down this run
+      (should (equal "cached.example found down this run, not probed" (monk-network-probe-endpoint "other.cached.example:22")))
+      (should-not connects)
+      ;; a different domain is still asked
+      (should-not (monk-network-host-reachable-p "far.example:443"))
+      (should (equal '("far.example" . 443) (car connects)))
+      ;; no resolver: stage two says no, no connect is tried
+      (setq connects nil)
+      (should-not (monk-network-host-reachable-p "dark.example:443"))
+      (should-not connects)
+      (should (member "dark.example" lookups))
+      ;; loopback never asks anything
+      (setq connects nil lookups nil)
+      (should (monk-network-host-reachable-p "localhost:9999"))
+      (should (monk-network-host-reachable-p "127.0.0.1:22"))
+      (should-not connects) (should-not lookups)))
+  ;; an IP literal skips the lookup in the real resolve-p
+  (cl-letf (((symbol-function 'monk-network--resolver) (lambda () (error "must not be asked"))))
+    (should (monk-network-resolve-p "203.0.113.7"))
+    (should (monk-network-resolve-p "2001:db8::1")))
+  ;; the real connect: loopback refuses on a closed port, which counts as an answer
+  (should (monk-network-connect-p "127.0.0.1" 1 1.0)))
+
+(ert-deftest monk-test-network-probe-gates ()
+  "Nothing is probed when the OS has no default route; nothing is probed under
+`monk-network-probe' nil (every host assumed up) or on a machine whose
+inventory says `probe' nil; `resolve' stops before the connect."
+  (let ((connects 0) (lookups 0))
+    (cl-letf (((symbol-function 'monk-network-ssh-hostname) #'identity)
+              ((symbol-function 'monk-network-resolve-p) (lambda (_h) (cl-incf lookups) t))
+              ((symbol-function 'monk-network-connect-p) (lambda (&rest _) (cl-incf connects) nil)))
+      ;; no route: offline at once, no lookup, no connect
+      (cl-letf (((symbol-function 'monk-network-up-p) (lambda () nil)))
+        (let ((monk--current-run (monk-run-create :machines nil)))
+          (should (equal "no default route" (monk-network-probe-endpoint "github.com:443")))
+          (should (= 0 lookups)) (should (= 0 connects))))
+      (cl-letf (((symbol-function 'monk-network-up-p) (lambda () t)))
+        ;; never probe: no stage runs and nothing is offline
+        (let ((monk-network-probe nil)
+              (r (monk-git-resource :name "~/x" :repo "https://github.com/a/b.git")))
+          (should-not (monk-resource-offline-host r (monk-test-machine)))
+          (should (= 0 lookups)) (should (= 0 connects)))
+        ;; resolve only: the lookup runs, the connect never does, the host counts as up
+        (let ((monk-network-probe 'resolve)
+              (monk--current-run (monk-run-create :machines nil)))
+          (should-not (monk-network-probe-endpoint "github.com:443"))
+          (should (= 1 lookups)) (should (= 0 connects)))
+        ;; a machine with probe nil in the inventory: assumed up, nothing asked
+        (let* ((m (monk-test-machine))
+               (r (monk-git-resource :name "~/x" :repo "https://github.com/a/b.git")))
+          (oset m vars '((probe . nil)))
+          (setq lookups 0 connects 0)
+          (should-not (monk-resource-offline-host r m))
+          (should (= 0 lookups)) (should (= 0 connects))
+          ;; the same resource on a machine that probes: offline, with the reason
+          (let ((monk--current-run (monk-run-create :machines nil)))
+            (should (equal '("github.com:443" . "github.com:443 does not answer")
+                           (monk-resource-offline-host r (monk-test-machine))))))))))
 
 (ert-deftest monk-test-network-hosts-per-class ()
   "Each class that reaches out names its hosts: git its remote, brew and the
 tap GitHub, rsync its remote sides, repo-file its URL but not a checkout;
 the :network key adds to every one and a local remote adds nothing."
   (require 'monk-sync) (require 'monk-repo)
-  (should (equal '("github.com") (monk-resource-network-hosts (monk-git-resource :name "~/x" :repo "https://github.com/a/b.git"))))
-  (should (equal '("git.sv.gnu.org") (monk-resource-network-hosts (monk-git-resource :name "~/x" :repo "tzz@git.sv.gnu.org:/srv/git/emacs.git"))))
+  (should (equal '("github.com:443") (monk-resource-network-hosts (monk-git-resource :name "~/x" :repo "https://github.com/a/b.git"))))
+  (should (equal '("git.sv.gnu.org:22") (monk-resource-network-hosts (monk-git-resource :name "~/x" :repo "tzz@git.sv.gnu.org:/srv/git/emacs.git"))))
   (should-not (monk-resource-network-hosts (monk-git-resource :name "~/x" :repo "/tmp/origin.git")))
-  (should (equal '("mirror.example" "github.com")
+  (should (equal '("mirror.example:22" "github.com:443")
                  (monk-resource-network-hosts (monk-git-resource :name "~/x" :repo "https://github.com/a/b.git" :network "mirror.example"))))
-  (should (equal '("github.com") (monk-resource-network-hosts (monk-brew-resource :name "b" :packages '("jq")))))
-  (should (equal '("github.com") (monk-resource-network-hosts (monk-brew-tap-resource :name "a/b"))))
-  (should (equal '("work.example") (monk-resource-network-hosts (monk-rsync-resource :name "s" :sources '("/x") :destination "work.example:dst"))))
-  (should (equal '("rs.example") (monk-resource-network-hosts (monk-rsync-resource :name "s" :sources '("rsync://rs.example/m/") :destination "/local"))))
+  (should (equal '("github.com:443") (monk-resource-network-hosts (monk-brew-resource :name "b" :packages '("jq")))))
+  (should (equal '("github.com:443") (monk-resource-network-hosts (monk-brew-tap-resource :name "a/b"))))
+  (should (equal '("work.example:22") (monk-resource-network-hosts (monk-rsync-resource :name "s" :sources '("/x") :destination "work.example:dst"))))
+  (should (equal '("rs.example:873") (monk-resource-network-hosts (monk-rsync-resource :name "s" :sources '("rsync://rs.example/m/") :destination "/local"))))
   (should-not (monk-resource-network-hosts (monk-rsync-resource :name "s" :sources '("/x") :destination "/y")))
-  (should (equal '("github.com") (monk-resource-network-hosts (monk-repo-file-resource :name "/tmp/f" :repo "https://github.com/o/n" :path "etc/conf"))))
+  (should (equal '("github.com:443") (monk-resource-network-hosts (monk-repo-file-resource :name "/tmp/f" :repo "https://github.com/o/n" :path "etc/conf"))))
   (should-not (monk-resource-network-hosts (monk-repo-file-resource :name "/tmp/f" :repo "https://github.com/o/n" :checkout "/tmp/co" :path "etc/conf")))
-  (should (equal '("example.org") (monk-resource-network-hosts (monk-command-resource :name "c" :program "curl" :network "https://example.org/x"))))
+  (should (equal '("example.org:443") (monk-resource-network-hosts (monk-command-resource :name "c" :program "curl" :network "https://example.org/x"))))
+  (should (equal '("example.org:8443") (monk-resource-network-hosts (monk-command-resource :name "c" :program "curl" :network "https://example.org:8443/x"))))
+  (should (equal '("work.example:22") (monk-resource-network-hosts (monk-command-resource :name "c" :program "ssh" :network "work.example"))))
   (should-not (monk-resource-network-hosts (monk-directory-resource :name "/tmp/d"))))
 
 (ert-deftest monk-test-offline-policy-skip-kept-fail ()
@@ -5907,12 +6059,14 @@ local hosts never count as offline."
                      (monk-command "fetch" "true" :network "example.org")
                      (monk-command "local" "true" :network "localhost" :creates (concat dir "local-ran"))
                      (monk-directory (concat dir "ok")))))
-      (cl-letf (((symbol-function 'monk-network-resolve-p)
-                 (lambda (host) (push host lookups) (not (member host '("github.com" "example.org"))))))
+      (cl-letf (((symbol-function 'monk-network-up-p) (lambda () t))
+                ((symbol-function 'monk-network-resolve-p) (lambda (_host) t))
+                ((symbol-function 'monk-network-connect-p)
+                 (lambda (host _port &optional _timeout) (push host lookups) (not (member host '("github.com" "example.org"))))))
         ;; skip (the default)
         (let ((run (monk-converge m policy :passes 1)))
           (should (eq 'skipped (monk-test-status run (concat dir "clone"))))
-          (should (equal "offline: github.com does not resolve" (monk-result-comment (monk-test-result run (concat dir "clone")))))
+          (should (equal "offline: github.com:443 is not reachable (github.com:443 does not answer)" (monk-result-comment (monk-test-result run (concat dir "clone")))))
           (should (eq 'skipped (monk-test-status run "fetch")))
           ;; localhost is never offline: the command ran (`true' leaves no file, so it stays due)
           (should-not (eq 'skipped (monk-test-status run "local")))
@@ -5927,7 +6081,7 @@ local hosts never count as offline."
         (let* ((monk-offline-policy 'kept)
                (run (monk-converge m policy :passes 1)))
           (should (eq 'kept (monk-test-status run (concat dir "clone"))))
-          (should (equal "offline: github.com does not resolve" (monk-result-comment (monk-test-result run (concat dir "clone")))))
+          (should (equal "offline: github.com:443 is not reachable (github.com:443 does not answer)" (monk-result-comment (monk-test-result run (concat dir "clone")))))
           (should (= 2 (monk-run-offline-count run)))
           (should (string-match-p "offline: 2" (monk-cli-summary-line run))))
         ;; fail: no lookup at all, the command runs and fails on its own
@@ -5957,17 +6111,19 @@ reads green but still does not satisfy its dependents."
                      (monk-command "build" "true" :creates (concat dir "built") :require (list (concat dir "clone")))
                      (monk-symlink (concat dir "link") (concat dir "built") :require '("build"))
                      (monk-directory (concat dir "beside")))))
-      (cl-letf (((symbol-function 'monk-network-resolve-p) (lambda (_host) nil)))
+      (cl-letf (((symbol-function 'monk-network-connect-p) (lambda (&rest _) nil))
+                ((symbol-function 'monk-network-up-p) (lambda () t))
+                ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
         (let ((run (monk-converge m policy :passes 1)))
           (should (eq 'repaired (monk-test-status run (concat dir "before"))))
           (should (eq 'repaired (monk-test-status run (concat dir "beside"))))
           (should (eq 'skipped (monk-test-status run (concat dir "clone"))))
           (should (eq 'skipped (monk-test-status run "build")))
-          (should (equal (format "offline: github.com does not resolve (require %s)" (concat dir "clone"))
+          (should (equal (format "offline: github.com:443 is not reachable (github.com:443 does not answer) (require %s)" (concat dir "clone"))
                          (monk-result-comment (monk-test-result run "build"))))
           (should (eq 'skipped (monk-test-status run (concat dir "link"))))
           ;; two links down, the path back is in the comment
-          (should (equal (format "offline: github.com does not resolve (require %s) (require build)" (concat dir "clone"))
+          (should (equal (format "offline: github.com:443 is not reachable (github.com:443 does not answer) (require %s) (require build)" (concat dir "clone"))
                          (monk-result-comment (monk-test-result run (concat dir "link")))))
           ;; the whole chain behind the network counts as offline
           (should (= 3 (monk-run-offline-count run)))
@@ -5976,7 +6132,7 @@ reads green but still does not satisfy its dependents."
                (run (monk-converge m policy :passes 1)))
           (should (eq 'kept (monk-test-status run (concat dir "clone"))))
           (should (eq 'skipped (monk-test-status run "build")))
-          (should (string-match-p "offline: github.com" (monk-result-comment (monk-test-result run "build"))))
+          (should (string-match-p "offline: github.com:443" (monk-result-comment (monk-test-result run "build"))))
           (should (eq 'skipped (monk-test-status run (concat dir "link")))))))))
 
 (ert-deftest monk-test-brew-update-skipped-offline ()
@@ -5986,12 +6142,16 @@ on it the update runs as before."
     (cl-letf (((symbol-function 'monk-exec)
                (lambda (_m program &rest args) (push (cons program (seq-take-while #'stringp args)) calls)
                  (monk-exec-create :exit-code 0 :output "")))
-              ((symbol-function 'monk-network-resolve-p) (lambda (_host) nil)))
+              ((symbol-function 'monk-network-connect-p) (lambda (&rest _) nil))
+              ((symbol-function 'monk-network-up-p) (lambda () t))
+              ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
       (should-not (monk-resource-class-init (monk-brew-resource :name "b" :packages '("jq")) m))
       (should-not calls))
     (cl-letf (((symbol-function 'monk-exec)
                (lambda (_m program &rest args) (push (cons program (seq-take-while #'stringp args)) calls)
                  (monk-exec-create :exit-code 0 :output "")))
+              ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
+              ((symbol-function 'monk-network-up-p) (lambda () t))
               ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
       (should (equal "brew update" (monk-resource-class-init (monk-brew-resource :name "b" :packages '("jq")) m)))
       (should (equal '(("brew" "update" "--quiet")) calls)))))
@@ -6002,7 +6162,9 @@ brew set alike: neither runs a command, each member gets the reason."
   (monk-test-with-tmpdir dir
     (let* ((m (monk-test-machine)) (monk-log-level nil) (calls nil)
            (clones (mapcar (lambda (n) (concat dir (format "c%d" n))) '(1 2 3))))
-      (cl-letf (((symbol-function 'monk-network-resolve-p) (lambda (_host) nil))
+      (cl-letf (((symbol-function 'monk-network-connect-p) (lambda (&rest _) nil))
+                ((symbol-function 'monk-network-up-p) (lambda () t))
+                ((symbol-function 'monk-network-resolve-p) (lambda (_host) t))
                 ((symbol-function 'monk-exec)
                  (lambda (_m program &rest args) (push (cons program (seq-take-while #'stringp args)) calls)
                    (monk-exec-create :exit-code 0 :output ""))))
@@ -6013,7 +6175,7 @@ brew set alike: neither runs a command, each member gets the reason."
                                  :passes 1)))
           (dolist (c clones)
             (should (eq 'skipped (monk-test-status run c)))
-            (should (equal "offline: github.com does not resolve" (monk-result-comment (monk-test-result run c)))))
+            (should (equal "offline: github.com:443 is not reachable (github.com:443 does not answer)" (monk-result-comment (monk-test-result run c)))))
           (should (eq 'skipped (monk-test-status run "one")))
           (should (eq 'skipped (monk-test-status run "two")))
           (should (= 5 (monk-run-offline-count run)))
