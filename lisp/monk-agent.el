@@ -875,8 +875,25 @@ runs is remembered and served right after."
       (monk-agent--full-converge policy timed))
     (monk-agent--serve-queued-requests)))
 
+(defvar monk-agent--ssh-agent nil
+  "The (PATH . SOURCE) of the ssh agent as of the last converge, for change notes.")
+
+(defun monk-agent--note-ssh-agent ()
+  "Adopt a live ssh agent and print a line when it changed since last time.
+A launchd agent under KeepAlive comes back on a new socket after it
+dies; a shell's value goes stale.  Asked before every converge, so
+the first ssh of the run finds the agent that is there now."
+  (let ((now (monk-ssh-agent-adopt)))
+    (unless (equal (car now) (car monk-agent--ssh-agent))
+      (when monk-agent--ssh-agent
+        (monk-cli-print-line (format "%s %s" (monk-cli--color "1" "monk-agent")
+                                     (if now (monk-ssh-agent-description)
+                                       (monk-cli--color "33" (monk-ssh-agent-description))))))
+      (setq monk-agent--ssh-agent now))))
+
 (defun monk-agent--full-converge-1 (policy &optional timed)
   "The body of `monk-agent--full-converge'; POLICY and TIMED as there."
+  (monk-agent--note-ssh-agent)
   (when timed
     (let ((delay (monk-agent-splay-seconds)))
       (when (> delay 0)
@@ -964,7 +981,8 @@ is already recorded."
     ;; and SIGTERM runs `kill-emacs-hook'.  Both must end the loop, not
     ;; leave a half-torn watch.
     (add-hook 'kill-emacs-hook #'monk-agent-stop)
-    (let ((keys (monk-agent--keys-start)))
+    (let ((keys (monk-agent--keys-start))
+          (agent (monk-ssh-agent-adopt)))
       (monk-cli-print-line
        (format "%s %s build %s start on %s%s as %s, ledger %s, socket %s, full converge every %ss%s"
                (monk-cli--color "1" "monk-agent") monk-version monk-build (oref m name)
@@ -975,7 +993,12 @@ is already recorded."
                (cond ((not monk-cli--tty) "  (no terminal: progress off)")
                      (keys (concat "  " (monk-cli--color "90" (monk-cli-keys-help))))
                      ((not monk-agent-terminal-keys) "")
-                     (t (concat "  " (monk-cli--color "33" (format "(keys off: %s)" monk-cli--keys-failure))))))))
+                     (t (concat "  " (monk-cli--color "33" (format "(keys off: %s)" monk-cli--keys-failure)))))))
+      ;; the ssh agent decides whether any remote resource can work; a
+      ;; stale SSH_AUTH_SOCK is the quiet cause of a wall of failures
+      (monk-cli-print-line
+       (format "%s %s" (monk-cli--color "1" "monk-agent")
+               (if agent (monk-ssh-agent-description) (monk-cli--color "33" (monk-ssh-agent-description))))))
     (let ((delay (monk-agent-splay-seconds)))
       (when (> delay 0)
         (monk-cli-print-line (format "splay: first converge in %ds" delay))

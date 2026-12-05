@@ -6144,6 +6144,131 @@ reads green but still does not satisfy its dependents."
           (should (string-match-p "offline: github.com:443" (monk-result-comment (monk-test-result run "build"))))
           (should (eq 'skipped (monk-test-status run (concat dir "link")))))))))
 
+(ert-deftest monk-test-refused-host-is-not-knocked-again ()
+  "The first resource a host turns away (ssh denies the key, sshd throttles)
+marks the endpoint refused for the run: later resources naming it skip with
+the refusal instead of connecting, the run line counts them as refused, a
+dependent of a refused resource skips too, and a different host is
+untouched.  Eleven rsyncs to one box tripped MaxStartups on 2026-12-04."
+  (require 'monk-sync) (require 'monk-cli)
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine)) (monk-log-level nil)
+           (ssh-calls 0)
+           (denied (concat "debug1: Connecting to box.example.org [10.0.0.9] port 22.\n"
+                           "debug1: Connection established.\n"
+                           "debug1: Offering public key: /home/u/.ssh/id_rsa\n"
+                           "u@box.example.org: Permission denied (publickey,password)."))
+           (policy (lambda (_m)
+                     (monk-command "first" "ssh" :args '("box.example.org" "true") :network "box.example.org"
+                                   :creates (concat dir "never"))
+                     (monk-command "second" "ssh" :args '("box.example.org" "true") :network "box.example.org"
+                                   :creates (concat dir "never2"))
+                     (monk-rsync "third" (list (concat dir "src")) "box.example.org:dst")
+                     (monk-directory (concat dir "after") :require '("second"))
+                     (monk-command "elsewhere" "ssh" :args '("other.example.net" "true") :network "other.example.net"
+                                   :creates (concat dir "never3")))))
+      (make-directory (concat dir "src"))
+      (cl-letf (((symbol-function 'monk-network-up-p) (lambda () t))
+                ((symbol-function 'monk-network-ssh-hostname) #'identity)
+                ((symbol-function 'monk-network-resolve-p) (lambda (_h) t))
+                ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
+                ((symbol-function 'monk-exec)
+                 (lambda (_m program &rest args)
+                   (cond
+                    ((member program '("ssh" "rsync"))
+                     (cl-incf ssh-calls)
+                     (monk-exec-create :command (cons program args) :exit-code 255 :output denied))
+                    (t (ignore args) (monk-exec-create :exit-code 0 :output ""))))))
+        (let ((run (monk-converge m policy :passes 1)))
+          ;; the first one knocked and was refused; its comment is the gist, not sixty lines
+          (should (eq 'failed (monk-test-status run "first")))
+          (should (string-prefix-p "ssh refused our key: " (monk-result-comment (monk-test-result run "first"))))
+          (should-not (string-match-p "debug1" (monk-result-comment (monk-test-result run "first"))))
+          ;; the second and the rsync to the same host did not knock
+          (should (eq 'skipped (monk-test-status run "second")))
+          (should (equal "refused: box.example.org:22 ssh refused our key" (monk-result-comment (monk-test-result run "second"))))
+          (should (eq 'skipped (monk-test-status run "third")))
+          ;; a dependent of a refused resource is not satisfied by it
+          (should (eq 'skipped (monk-test-status run (concat dir "after"))))
+          (should (string-match-p "refused: box.example.org:22" (monk-result-comment (monk-test-result run (concat dir "after")))))
+          ;; the other host was asked on its own, and refused on its own
+          (should (eq 'failed (monk-test-status run "elsewhere")))
+          ;; two connections in all: one per host
+          (should (= 2 ssh-calls))
+          (should (= 3 (monk-run-refused-count run)))
+          (should (= 0 (monk-run-offline-count run)))
+          (should (string-match-p "refused: 3" (monk-cli-summary-line run))))))))
+
+(ert-deftest monk-test-ssh-agent-discovery ()
+  "A live SSH_AUTH_SOCK is kept; a dead one is replaced by what launchctl
+publishes on macOS and the environment is updated for children; with
+neither the description says none and names the dead path.  The sockets
+are throwaway listeners under a temp dir, never the user's agent."
+  (monk-test-with-tmpdir dir
+    (let* ((live (concat dir "live.sock"))
+           (other (concat dir "other.sock"))
+           (listener (make-network-process :name "monk-test-agent" :family 'local :service live :server t :noquery t))
+           (listener2 (make-network-process :name "monk-test-agent2" :family 'local :service other :server t :noquery t))
+           (saved (getenv "SSH_AUTH_SOCK")))
+      (unwind-protect
+          (progn
+            (should (monk-ssh-agent-socket-live-p live))
+            (should-not (monk-ssh-agent-socket-live-p (concat dir "none.sock")))
+            (should-not (monk-ssh-agent-socket-live-p dir))
+            ;; live in the environment: kept, source environment, no launchctl asked
+            (setenv "SSH_AUTH_SOCK" live)
+            (cl-letf (((symbol-function 'call-process) (lambda (&rest _) (error "launchctl must not be asked"))))
+              (should (equal (cons live 'environment) (monk-ssh-agent-socket)))
+              (should (equal (cons live 'environment) (monk-ssh-agent-adopt)))
+              (should (equal (format "ssh agent: %s" (abbreviate-file-name live)) (monk-ssh-agent-description))))
+            ;; dead in the environment, live in launchd: adopted, environment rewritten
+            (setenv "SSH_AUTH_SOCK" (concat dir "gone.sock"))
+            (cl-letf (((symbol-function 'executable-find) (lambda (p &rest _) (equal p "launchctl")))
+                      ((symbol-function 'call-process)
+                       (lambda (program &optional _in dest _display &rest args)
+                         (should (equal program "launchctl"))
+                         (should (equal args '("getenv" "SSH_AUTH_SOCK")))
+                         (let ((buf (if (consp dest) (car dest) dest)))
+                           (when (eq buf t) (insert other "\n")))
+                         0)))
+              (let ((system-type 'darwin))
+                (should (equal (cons other 'launchctl) (monk-ssh-agent-socket)))
+                (should (string-match-p "from launchctl; SSH_AUTH_SOCK was stale" (monk-ssh-agent-description)))
+                (should (equal (cons other 'launchctl) (monk-ssh-agent-adopt)))
+                (should (equal other (getenv "SSH_AUTH_SOCK")))
+                ;; now live in the environment: environment again
+                (should (equal (cons other 'environment) (monk-ssh-agent-socket))))
+              ;; not darwin: launchctl is never consulted
+              (setenv "SSH_AUTH_SOCK" (concat dir "gone.sock"))
+              (let ((system-type 'gnu/linux))
+                (should-not (monk-ssh-agent-socket))
+                (should (string-match-p "none (SSH_AUTH_SOCK=.*gone.sock is dead)" (monk-ssh-agent-description)))))
+            ;; nothing anywhere
+            (setenv "SSH_AUTH_SOCK" nil)
+            (cl-letf (((symbol-function 'call-process) (lambda (&rest _) 1)))
+              (let ((system-type 'darwin))
+                (should-not (monk-ssh-agent-adopt))
+                (should (equal "ssh agent: none" (monk-ssh-agent-description))))))
+        (delete-process listener) (delete-process listener2)
+        (setenv "SSH_AUTH_SOCK" saved)))))
+
+(ert-deftest monk-test-refusal-signatures ()
+  "The texts sshd and ssh print when a host turns us away map to short reasons;
+an ordinary failure maps to nothing and leaves no mark."
+  (should (equal "ssh refused our key" (monk-network-refusal-reason "x: Permission denied (publickey,password).")))
+  (should (equal "sshd is throttling connections (MaxStartups)"
+                 (monk-network-refusal-reason "kex_exchange_identification: banner line 0: Not allowed at this time")))
+  (should (equal "the host reset the connection" (monk-network-refusal-reason "read: Connection reset by peer")))
+  (should-not (monk-network-refusal-reason "fatal: not a git repository"))
+  (should-not (monk-network-refusal-reason nil))
+  (let ((monk--current-run (monk-run-create :machines nil))
+        (r (monk-command-resource :name "c" :program "ssh" :network "box.example.org")))
+    (should-not (monk-network-note-refusal r "exit 1: something else"))
+    (should-not (monk-network-refused-reason "box.example.org:22"))
+    (should (equal "ssh refused our key" (monk-network-note-refusal r "Permission denied (publickey)")))
+    (should (equal "ssh refused our key" (monk-network-refused-reason "box.example.org:22")))
+    (should (equal "refused this run: ssh refused our key" (monk-network-probe-endpoint "box.example.org:22")))))
+
 (ert-deftest monk-test-brew-update-skipped-offline ()
   "Off the network the brew class-init runs no `brew update' and logs one line;
 on it the update runs as before."

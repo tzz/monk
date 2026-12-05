@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-04.4"
+(defconst monk-build "2026-12-04.5"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -1919,9 +1919,23 @@ command runs and fails on its own."
   "Skip comment for a resource whose network endpoint is not there.
 The arguments are the endpoint, HOST:PORT, and the probe's reason.")
 
+(defconst monk-skip-refused-format "refused: %s %s"
+  "Skip comment for a resource whose endpoint refused us earlier this run.
+The arguments are the endpoint and the refusal recorded.")
+
 (defun monk-offline-comment (found)
-  "Return the skip comment for FOUND, (ENDPOINT . REASON) from the probe."
-  (format monk-skip-offline-format (car found) (cdr found)))
+  "Return the skip comment for FOUND, (ENDPOINT . REASON) from the probe.
+A refusal gets its own words: the host is there, it is we who were
+turned away, and the count on the run line keeps them apart."
+  (if (string-prefix-p "refused this run: " (cdr found))
+      (format monk-skip-refused-format (car found)
+              (substring (cdr found) (length "refused this run: ")))
+    (format monk-skip-offline-format (car found) (cdr found))))
+
+(defun monk-result-refused-p (result)
+  "Return non-nil when RESULT skipped because its endpoint refused us this run."
+  (let ((comment (monk-result-comment result)))
+    (and (stringp comment) (string-prefix-p "refused: " comment))))
 
 (cl-defgeneric monk-resource-network-hosts (resource)
   "Return the network endpoints RESOURCE needs, a list of HOST:PORT strings.
@@ -2189,8 +2203,13 @@ port must get an answer.  A host that answers and then fails the
 command is the command's own failure to report."
   (let ((host (monk-endpoint-host endpoint))
         (port (monk-endpoint-port endpoint)))
-    (if (member host monk-network-local-hosts)
-        nil
+    (cond
+     ((member host monk-network-local-hosts) nil)
+     ;; refused earlier this run: the host was there, we were not let in;
+     ;; ahead of the probe cache, since the probe said yes before that
+     ((monk-network-refused-reason endpoint)
+      (format "refused this run: %s" (monk-network-refused-reason endpoint)))
+     (t
       ;; the cache holds the reason string, or `up'; outside a run every
       ;; call asks again, which only a test does
       (let ((answer (or (monk-run-context-get (list 'network-host endpoint))
@@ -2209,12 +2228,107 @@ command is the command's own failure to report."
                                (when key (monk-run-context-put key t)))
                              (format "%s:%d does not answer" real port))
                             (t 'up)))))))
-        (and (stringp answer) answer)))))
+        (and (stringp answer) answer))))))
 
 (defun monk-network-host-reachable-p (endpoint)
   "Return non-nil when ENDPOINT, HOST:PORT, is there.
 See `monk-network-probe-endpoint'."
   (null (monk-network-probe-endpoint endpoint)))
+
+(defconst monk-ssh-agent-variable "SSH_AUTH_SOCK"
+  "The environment variable that names the ssh agent's socket.")
+
+(defun monk-ssh-agent-socket-live-p (path)
+  "Return non-nil when PATH is a socket something listens on."
+  (and (stringp path) (not (string-empty-p path))
+       (let ((modes (file-attribute-modes (file-attributes path))))
+         (and modes (eq (aref modes 0) ?s)))))
+
+(defun monk-ssh-agent-socket ()
+  "Return (PATH . SOURCE) for a live ssh agent socket, or nil.
+SOURCE is `environment' when `SSH_AUTH_SOCK' already names a socket
+that exists, `launchctl' when it did not but launchd's environment
+does (macOS: an agent started by a launchd job publishes its socket
+there with `launchctl setenv', and a shell opened before that, or a
+job started with a stale value, carries a path that is gone).  Nil
+when neither names a live socket: then every ssh falls back to keys
+on disk and fails for want of a passphrase, which is the thing to
+say out loud rather than find in sixty lines of `debug1'."
+  (let ((current (getenv monk-ssh-agent-variable)))
+    (cond
+     ((monk-ssh-agent-socket-live-p current) (cons current 'environment))
+     ((and (eq system-type 'darwin) (executable-find "launchctl"))
+      (let ((published (with-temp-buffer
+                         (let ((default-directory temporary-file-directory))
+                           (when (eql 0 (call-process "launchctl" nil '(t nil) nil "getenv" monk-ssh-agent-variable))
+                             (string-trim (buffer-string)))))))
+        (and (monk-ssh-agent-socket-live-p published) (cons published 'launchctl)))))))
+
+(defun monk-ssh-agent-adopt ()
+  "Point this Emacs and its children at a live ssh agent.
+Return (PATH . SOURCE), or nil when none is there.
+When `SSH_AUTH_SOCK' is stale and launchd knows a live one, `setenv'
+it, so every `ssh', `git' and `rsync' Monk starts from here on finds
+the agent.  A live value in the environment is left as it is."
+  (let ((found (monk-ssh-agent-socket)))
+    (when (and found (eq (cdr found) 'launchctl))
+      (setenv monk-ssh-agent-variable (car found)))
+    found))
+
+(defun monk-ssh-agent-description ()
+  "Return one phrase about the ssh agent for a banner: its path and source."
+  (let ((found (monk-ssh-agent-socket))
+        (stale (getenv monk-ssh-agent-variable)))
+    (cond
+     ((null found)
+      (if (and stale (not (string-empty-p stale)))
+          (format "ssh agent: none (%s=%s is dead)" monk-ssh-agent-variable (abbreviate-file-name stale))
+        "ssh agent: none"))
+     ((eq (cdr found) 'launchctl)
+      (format "ssh agent: %s (from launchctl; %s was %s)" (abbreviate-file-name (car found))
+              monk-ssh-agent-variable (if (and stale (not (string-empty-p stale))) "stale" "unset")))
+     (t (format "ssh agent: %s" (abbreviate-file-name (car found)))))))
+
+(defconst monk-network-refusal-signatures
+  '(("Permission denied (publickey" . "ssh refused our key")
+    ("Permission denied, please try again" . "ssh refused our key")
+    ("Not allowed at this time" . "sshd is throttling connections (MaxStartups)")
+    ("kex_exchange_identification" . "sshd closed the connection before the key exchange")
+    ("Connection closed by remote host" . "the host closed the connection")
+    ("Connection reset by peer" . "the host reset the connection")
+    ("Too many authentication failures" . "ssh refused after too many key offers"))
+  "Texts in a failed command's output that mean the host refused us.
+Each entry is (NEEDLE . REASON).  A host that refuses once this run
+refuses the next ten times too, and sshd counts every try: after the
+first, later resources that name the same endpoint skip with REASON
+instead of knocking again.  Distinct from offline: the host is there
+and answered; it is the login or the server's limit that fails.")
+
+(defun monk-network-refusal-reason (text)
+  "Return the `monk-network-refusal-signatures' reason TEXT shows, or nil."
+  (and (stringp text)
+       (cdr (seq-find (lambda (sig) (string-match-p (regexp-quote (car sig)) text))
+                      monk-network-refusal-signatures))))
+
+(defun monk-network--refused-key (endpoint)
+  "Return the run-cache key under which ENDPOINT is marked refused."
+  (list 'network-host-refused endpoint))
+
+(defun monk-network-note-refusal (resource text)
+  "Mark every endpoint of RESOURCE refused this run when TEXT shows a refusal.
+Return the reason recorded, or nil when TEXT is an ordinary failure.
+Called where a resource's failure is turned into its result, so a
+class need not know: a git `ls-remote', an rsync over ssh, and a
+`monk-command' running ssh all leave the same marks."
+  (let ((reason (monk-network-refusal-reason text)))
+    (when (and reason monk--current-run)
+      (dolist (endpoint (monk-resource-network-hosts resource))
+        (monk-run-context-put (monk-network--refused-key endpoint) reason)))
+    reason))
+
+(defun monk-network-refused-reason (endpoint)
+  "Return why ENDPOINT was marked refused this run, or nil."
+  (monk-run-context-get (monk-network--refused-key endpoint)))
 
 (defun monk-resource-offline-host (resource &optional machine)
   "Return the first network endpoint of RESOURCE that is not there, or nil.
@@ -2991,6 +3105,7 @@ whatever its status says: the chain behind a network dependency
 converges up to it and not past it, under `kept' as under `skip'."
   (and result
        (not (monk-result-offline-p result))
+       (not (monk-result-refused-p result))
        (or (memq (monk-result-status result)
                  (list monk-status-kept monk-status-repaired monk-status-would-repair))
            (equal (monk-result-comment result) monk-skip-not-selected)
@@ -3072,7 +3187,8 @@ action runs once after the run converged."
               (throw 'done (setq verdict 'skip
                                  detail (let ((dark (monk--unreachable-ref node nodes))
                                               (offline (seq-find (lambda (n) (and (monk-node-result n)
-                                                                                  (monk-result-offline-p (monk-node-result n))))
+                                                                                  (or (monk-result-offline-p (monk-node-result n))
+                                                                                      (monk-result-refused-p (monk-node-result n)))))
                                                                  targets)))
                                           (cond
                                            (dark (format "%s %s: %s is unreachable" kind (monk-ref-name ref) dark))
@@ -3521,9 +3637,18 @@ and command below sees it through `monk-machine-method'."
        (setf (monk-result-status result) monk-status-skipped
              (monk-result-comment result) (cadr err)))
       (t
-       (setf (monk-result-status result)
-             (if (> (monk-result-degree result) 0.0) monk-status-partial monk-status-failed)
-             (monk-result-comment result) (error-message-string err))))
+       ;; A refusal by a host the resource reaches out to (ssh denied
+       ;; our key, sshd throttling) marks the endpoint for the rest of
+       ;; the run, so the next resource to it skips instead of knocking
+       ;; again: eleven rsyncs to one box tripped sshd's MaxStartups
+       ;; on 2026-12-04, each one failing slower than the last.
+       (let ((refusal (monk-network-note-refusal resource (error-message-string err))))
+         (setf (monk-result-status result)
+               (if (> (monk-result-degree result) 0.0) monk-status-partial monk-status-failed)
+               (monk-result-comment result)
+               (if refusal
+                   (format "%s: %s" refusal (monk--failure-gist err))
+                 (error-message-string err))))))
      ;; The result itself carries the failure; reports and the CLI
      ;; print it.  Logged at info so a terminal does not see it twice.
      (monk-log 'info "%s: %s %s %s: %s"
@@ -3559,6 +3684,22 @@ DETAIL names the changed ref.  With DRY-RUN, report only."
   results
   (repaired 0)
   (repaired-keys nil))
+
+(defun monk--failure-gist (err)
+  "Return the telling part of ERR, a failure: its last non-debug lines, capped.
+A `monk-exec-error' carries the command's output as its last datum,
+and an `ssh -v' failure there is sixty `debug1:' lines and one that
+matters; the comment keeps the lines that are not debug chatter, at
+most three.  Any other error gives its message.  The whole text
+stays in the log either way."
+  (let* ((text (if (and (eq (car err) 'monk-exec-error) (stringp (car (last err))))
+                   (car (last err))
+                 (error-message-string err)))
+         (lines (seq-remove (lambda (l) (or (string-prefix-p "debug" (string-trim l))
+                                            (string-empty-p (string-trim l))))
+                            (split-string text "\n")))
+         (tail (last lines 3)))
+    (if tail (mapconcat #'string-trim tail " | ") (string-trim text))))
 
 (defconst monk-skip-fatal "an earlier :fatal resource failed on this machine"
   "Skip comment on nodes left after a :fatal failure on their machine.")
@@ -4602,6 +4743,14 @@ Those carry a `monk-skip-offline-format' comment: a host they need did
 not resolve, per `monk-offline-policy'.  Both the skipped and the kept
 form count, so the line reads the same whichever policy is on."
   (seq-count (lambda (r) (and (monk-result-offline-p r)
+                              (or (null machine) (equal (monk-result-machine r) machine))))
+             (monk-run-results run)))
+
+(defun monk-run-refused-count (run &optional machine)
+  "Return how many results of RUN, or of MACHINE, skipped behind a refusal.
+Those carry a `monk-skip-refused-format' comment: an endpoint they
+name turned an earlier resource away this run, so they did not knock."
+  (seq-count (lambda (r) (and (monk-result-refused-p r)
                               (or (null machine) (equal (monk-result-machine r) machine))))
              (monk-run-results run)))
 
