@@ -3430,6 +3430,54 @@ inside a walked tree is dropped, and ~ itself is never walked."
             (should-not (member "bootout" (mapcar #'cadr calls)))
             (should-not (member "bootstrap" (mapcar #'cadr calls)))))))))
 
+(ert-deftest monk-test-launchd-bootout-waits-for-launchd ()
+  "A bootstrap after bootout waits until launchctl print stops listing the job.
+launchd removes a job after `bootout' returns; a bootstrap in that
+window fails with EIO (seen on a Mac, 2026-12-05).  Here print keeps saying
+loaded for two polls after the bootout.  When the job never leaves,
+the repair fails with a clear reason instead of a bootstrap error."
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine))
+           (job '((ProgramArguments . ("/bin/sh" "-c" "sleep 1")) (KeepAlive . t)))
+           (monk-launchd-agent-directory (concat dir "agents/"))
+           (r (monk-launchd-resource :name "org.example.slow" :plist job))
+           (loaded t) (lingering 0) (calls nil))
+      (make-directory (concat dir "agents"))
+      (with-temp-file (concat dir "agents/org.example.slow.plist") (insert "old"))
+      (cl-letf (((symbol-function 'monk-exec)
+                 (lambda (_m program &rest args)
+                   (push (cons program (seq-take-while #'stringp args)) calls)
+                   (pcase (cons program (car args))
+                     (`("launchctl" . "print")
+                      (if (> lingering 0)
+                          (progn (cl-decf lingering) (monk-exec-create :exit-code 0 :output "\tpid = 7\n"))
+                        (monk-exec-create :exit-code (if loaded 0 113) :output (if loaded "\tpid = 7\n" ""))))
+                     (`("launchctl" . "bootstrap") (setq loaded t) (monk-exec-create :exit-code 0 :output ""))
+                     (`("launchctl" . "bootout") (setq loaded nil lingering 2) (monk-exec-create :exit-code 0 :output ""))
+                     (`("id" . "-u") (monk-exec-create :exit-code 0 :output "501\n"))
+                     (_ (monk-exec-create :exit-code 0 :output "")))))
+                ((symbol-function 'sit-for) (lambda (_seconds) (push '("sit-for") calls) t)))
+        (let ((monk--current-run (monk-run-create)))
+          (should (equal "wrote plist, loaded" (monk-repair r m (monk-check r m))))
+          (let ((launchctl (delq nil (mapcar (lambda (c)
+                                               (cond ((equal (car c) "sit-for") 'wait)
+                                                     ((equal (car c) "launchctl") (intern (cadr c)))))
+                                             (reverse calls)))))
+            ;; after the bootout: two prints still list the job, each followed
+            ;; by a wait, then a print that does not, then the bootstrap
+            (should (equal '(print wait print wait print bootstrap)
+                           (seq-drop launchctl (1+ (seq-position launchctl 'bootout)))))
+            (should (= 1 (seq-count (lambda (c) (eq c 'bootstrap)) launchctl)))
+            (should (= 1 (seq-count (lambda (c) (eq c 'bootout)) launchctl))))
+          ;; the job never leaves: the repair says so, and no bootstrap runs
+          (setq calls nil)
+          (oset r plist (cons '(Nice . 5) job))
+          (let ((monk-launchd-bootout-timeout 0.0))
+            (setq lingering 1000)
+            (let ((err (should-error (monk-repair r m (monk-check r m)) :type 'monk-resource-error)))
+              (should (string-match-p "still lists gui/501/org.example.slow" (cadr err)))))
+          (should-not (member "bootstrap" (mapcar #'cadr (seq-filter (lambda (c) (equal (car c) "launchctl")) calls)))))))))
+
 (ert-deftest monk-test-process-running-p-builds-pgrep ()
   "The helper picks -f for a pattern, -x for an exact name, -u for a user,
 and the answer is pgrep's exit code."

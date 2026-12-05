@@ -990,10 +990,16 @@ is already recorded."
                (monk-owner-string (monk-owner))
                (abbreviate-file-name (monk-agent-ledger-path))
                (abbreviate-file-name (monk-agent-local-socket-path)) monk-agent-full-interval
-               (cond ((not monk-cli--tty) "  (no terminal: progress off)")
-                     (keys (concat "  " (monk-cli--color "90" (monk-cli-keys-help))))
-                     ((not monk-agent-terminal-keys) "")
-                     (t (concat "  " (monk-cli--color "33" (format "(keys off: %s)" monk-cli--keys-failure)))))))
+               (if monk-cli--tty "" "  (no terminal: progress off)")))
+      ;; the keys on a line of their own: the start line already wraps
+      ;; on an ordinary terminal
+      (cond (keys (monk-cli-print-line
+                   (format "%s %s" (monk-cli--color "1" "monk-agent")
+                           (monk-cli--color "90" (monk-cli-keys-help)))))
+            ((and monk-cli--tty monk-agent-terminal-keys)
+             (monk-cli-print-line
+              (format "%s %s" (monk-cli--color "1" "monk-agent")
+                      (monk-cli--color "33" (format "keys off: %s" monk-cli--keys-failure))))))
       ;; the ssh agent decides whether any remote resource can work; a
       ;; stale SSH_AUTH_SOCK is the quiet cause of a wall of failures
       (monk-cli-print-line

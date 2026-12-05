@@ -49,6 +49,18 @@
 (defconst monk-launchd-daemon-directory "/Library/LaunchDaemons/"
   "Directory for system launchd daemons.")
 
+(defcustom monk-launchd-bootout-timeout 5.0
+  "Seconds to wait for launchd to forget a job after `launchctl bootout'.
+`bootout' returns before launchd removes the job.  A `bootstrap' of
+the same label in that window fails with \"Bootstrap failed: 5:
+Input/output error\".  The repair polls `launchctl print' until the
+job is gone, up to this long, then bootstraps."
+  :type 'number
+  :group 'monk)
+
+(defconst monk-launchd-bootout-poll 0.25
+  "Seconds between two `launchctl print' polls after a bootout.")
+
 (defconst monk-sysctl-config-file "/etc/sysctl.d/90-monk.conf"
   "File that stores persistent sysctl settings.")
 
@@ -623,6 +635,23 @@ numbers, t, nil (false), lists of strings (arrays), or alists (dicts)."
               (= (string-to-number (match-string 1 (monk-exec-output exec)))
                  (emacs-pid))))))
 
+(cl-defmethod monk--launchd-bootout ((r monk-launchd-resource) (m monk-machine))
+  "Boot job R out of launchd on M and wait until launchd no longer lists it.
+`bootout' is asynchronous; see `monk-launchd-bootout-timeout'.  Signals
+`monk-resource-error' when the job is still listed after the wait."
+  (let ((target (format "%s/%s" (monk--launchd-domain r m) (oref r name)))
+        (deadline (+ (float-time) monk-launchd-bootout-timeout))
+        (listed t))
+    (monk-exec-string m "launchctl" "bootout" target :sudo (oref r daemon))
+    (while (and (setq listed (monk--launchd-loaded-p r m))
+                (< (float-time) deadline))
+      ;; `sit-for' rather than `sleep-for': C-g works.
+      (sit-for monk-launchd-bootout-poll))
+    (when listed
+      (signal 'monk-resource-error
+              (list (format "launchd still lists %s %ss after bootout"
+                            target monk-launchd-bootout-timeout))))))
+
 (cl-defmethod monk-check ((r monk-launchd-resource) (m monk-machine))
   (let ((changes nil)
         (sudo (oref r daemon)))
@@ -656,13 +685,13 @@ numbers, t, nil (false), lists of strings (arrays), or alists (dicts)."
         (push "this agent's own job: the new plist applies at its next start" notes)
         (setf (plist-get changes :loaded) nil))
        ((monk--launchd-loaded-p r m)
-        (monk-exec m "launchctl" "bootout" (format "%s/%s" domain (oref r name)) :sudo sudo)
+        (monk--launchd-bootout r m)
         (setf (plist-get changes :loaded) (list nil (oref r loaded))))))
     (when (plist-get changes :loaded)
       (if (oref r loaded)
           (progn (monk-exec-string m "launchctl" "bootstrap" domain path :sudo sudo)
                  (push "loaded" notes))
-        (monk-exec-string m "launchctl" "bootout" (format "%s/%s" domain (oref r name)) :sudo sudo)
+        (monk--launchd-bootout r m)
         (push "unloaded" notes)))
     (string-join (nreverse notes) ", ")))
 
