@@ -67,6 +67,7 @@
 (require 'monk-watch)
 (require 'monk-event)
 (require 'monk-cli)
+(require 'monk-updates)
 (defvar monk-reload-last-failures)
 (require 'timer)
 ;; Every agent run goes to the history database when this Emacs has
@@ -271,6 +272,15 @@ The summary line is printed in any case."
 pid N' / `apply for pid N' when a connected session asked.  Bound
 around each run by its starter; nil means the run came from the watch.")
 
+(defvar monk-agent--updates nil
+  "What the last converge found pending: (TIME . GROUPS), or nil before one.
+GROUPS are `monk-update-group's; see `monk-updates-collect'.  Set from
+every run that looked, so a run with nothing to report clears an
+older list.")
+
+(defvar monk-agent--upgrade-queued nil
+  "Non-nil when U was pressed during a run; the upgrade runs after it.")
+
 (defun monk-agent--report (run &optional _verbose)
   "The agent's report function: record RUN, publish it, print the summary.
 The line names the run's origin, so a run a session asked for over the
@@ -280,6 +290,8 @@ above the status line."
   (monk-agent-record run)
   (monk-agent--etcd (lambda () (monk-etcd-publish-run run)))
   (monk-agent--announce run)
+  (when (monk-run-pending-updates-checked-p run)
+    (setq monk-agent--updates (cons (current-time) (monk-run-pending-updates run))))
   (unless (and monk-agent-print-changes (memq #'monk-cli--progress monk-progress-functions))
     (when monk-agent-print-changes
       (dolist (r (monk-run-results run))
@@ -480,9 +492,80 @@ in use, nil when nothing could be watched."
 
 (defcustom monk-agent-terminal-keys t
   "When non-nil, the agent in a terminal answers single keys.
-g converges now (reload first, as the timer does), q stops the agent,
-? prints the list.  Off a terminal nothing is read."
+g converges now (reload first, as the timer does), p lists the
+pending package updates, U upgrades them on this terminal, q stops
+the agent, ? prints the list.  Off a terminal nothing is read."
   :type 'boolean)
+
+(defun monk-agent--key-updates ()
+  "The p key: list the pending package updates the last converge found."
+  (dolist (line (if monk-agent--updates
+                    (monk-updates-lines (cdr monk-agent--updates) (car monk-agent--updates))
+                  (list "pending updates: not checked yet; the first converge asks")))
+    (monk-cli-print-line (format "%s %s" (monk-cli--color "1" "monk-agent") line))))
+
+(defun monk-agent--key-upgrade ()
+  "The U key: upgrade the pending packages, on this terminal.
+During a run the upgrade waits for the run to end, as a converge
+would; the package managers hold one lock each.  With nothing pending
+the key says so and does nothing."
+  (cond
+   ((null (cdr monk-agent--updates))
+    (monk-cli-print-line (format "%s `U': nothing pending%s" (monk-cli--color "1" "monk-agent")
+                                 (if monk-agent--updates "" "; the first converge asks"))))
+   ((monk-agent--run-in-progress-p)
+    (setq monk-agent--upgrade-queued t)
+    (monk-cli-print-line (format "%s `U': upgrade queued after this run" (monk-cli--color "1" "monk-agent"))))
+   (t (monk-agent--upgrade-now))))
+
+(defun monk-agent--serve-queued-upgrade ()
+  "Run the upgrade U queued during a run, once no run is on."
+  (when (and monk-agent--upgrade-queued (not (monk-agent--run-in-progress-p)))
+    (setq monk-agent--upgrade-queued nil)
+    (monk-agent--upgrade-now)))
+
+(defun monk-agent--upgrade-now ()
+  "Upgrade every pending group on the terminal, record each, then converge.
+Each group's command runs with the terminal attached, so sudo and the
+managers can ask; a group that fails does not stop the next.  The
+converge after re-reads what is pending and applies the policy to
+whatever the upgrades changed."
+  (let ((groups (cdr monk-agent--updates))
+        (bold (monk-cli--color "1" "monk-agent")))
+    (setq monk-agent--upgrade-queued nil
+          monk-agent--updates nil)
+    (monk-cli-print-line (format "%s `U': upgrading %d package%s in %d group%s; answer any prompts here"
+                                 bold (monk-updates-count groups) (if (= 1 (monk-updates-count groups)) "" "s")
+                                 (length groups) (if (= 1 (length groups)) "" "s")))
+    (dolist (group groups)
+      (let* ((host (oref (monk-update-group-machine group) name))
+             (label (monk-update-group-label group))
+             (names (monk-update-group-names group))
+             (command (condition-case err
+                          (monk-updates-upgrade-command group)
+                        (error (monk-cli-print-line (format "%s %s %s: %s" bold host label (error-message-string err)))
+                               nil))))
+        (when command
+          (monk-cli-print-line (format "%s %s %s: %s" bold host label (string-join names " ")))
+          (let ((exit (monk-cli-run-on-terminal command)))
+            (monk-agent--append-event (monk-event-upgrade host label names exit))
+            (monk-cli-print-line
+             (format "%s %s %s: %s" bold host label
+                     (cond ((null exit) (monk-cli--color "33" "no terminal; nothing ran"))
+                           ((eql exit 0) "done")
+                           (t (monk-cli--color "31" (format "exit %s" exit))))))))))
+    (let ((monk-agent--run-origin "key U"))
+      (monk-agent--full-converge monk-agent--policy))))
+
+(defun monk-agent--append-event (event)
+  "Append EVENT, an alist, to the ledger and send it to subscribers."
+  (let ((file (monk-agent-ledger-path)))
+    (make-directory (file-name-directory file) t)
+    (with-temp-buffer
+      (insert (monk-event-line event))
+      (let ((coding-system-for-write 'utf-8-unix))
+        (append-to-file (point-min) (point-max) file))))
+  (monk-agent--broadcast event))
 
 (defun monk-agent--key-converge ()
   "The g key: reload what changed and converge now.
@@ -506,6 +589,8 @@ says so.  C-c interrupts a run at once, as before."
 (defun monk-agent-key-bindings ()
   "Return the (CHAR FUNCTION DESCRIPTION) list the agent reads on a terminal."
   (list (list ?g #'monk-agent--key-converge "converge now")
+        (list ?p #'monk-agent--key-updates "pending updates")
+        (list ?U #'monk-agent--key-upgrade "upgrade them here")
         (list ?q #'monk-agent--key-stop "stop after this run")))
 
 (defconst monk-agent-keys-note "`C-c' interrupts the autopilot at once"
@@ -918,15 +1003,20 @@ the first ssh of the run finds the agent that is there now."
         (monk-run-report (monk-converge (or monk-agent--machine (monk-agent-machine)) policy
                                         :dry-run monk-agent--probation))))))
 
+(defun monk-agent--updates-note ()
+  "Return `  updates: N' for the watching line, or the empty string when none."
+  (let ((n (monk-updates-count (cdr monk-agent--updates))))
+    (if (> n 0) (monk-cli--color "36" (format "  updates: %d" n)) "")))
+
 (defun monk-agent--idle-text ()
-  "Text of the watching line: paths, runs, uptime, next full converge."
+  "Text of the watching line: paths, runs, uptime, next full converge, updates."
   (let ((w monk-watch--current)
         (next (and monk-agent--full-timer
                    (max 0 (round (float-time (time-subtract (timer--time monk-agent--full-timer)
                                                              (current-time))))))))
     (if (null w)
         "watching"
-      (format "%s%s %d dir(s) %d link(s)  %d run(s)  up %s%s  source: %s"
+      (format "%s%s %d dir(s) %d link(s)  %d run(s)  up %s%s  source: %s%s"
               (if monk-agent--probation (monk-cli--color "33" "PROBATION ") "")
               (if (monk-watch-backend-alive-p w)
                   "watching"
@@ -936,7 +1026,8 @@ the first ssh of the run finds the agent that is there now."
               (monk-watch-runs w)
               (monk-format-duration (float-time (time-since (monk-watch-started w))) t)
               (if next (format "  full in %s" (monk-format-duration next)) "")
-              (or monk-agent--source-backend "off")))))
+              (or monk-agent--source-backend "off")
+              (monk-agent--updates-note)))))
 
 (defun monk-agent-stop ()
   "Make the agent loop return after the current iteration."
@@ -1034,7 +1125,9 @@ is already recorded."
         (condition-case nil
             (while monk-agent--running
               ;; Timers and file notifications fire inside this wait.
-              (accept-process-output nil monk-agent-loop-interval))
+              (accept-process-output nil monk-agent-loop-interval)
+              ;; a U pressed during a run waits here for the run to end
+              (monk-agent--serve-queued-upgrade))
           (quit (monk-cli-print-line "monk-agent: interrupted")))
       (remove-hook 'kill-emacs-hook #'monk-agent-stop)
       (dolist (timer (list monk-agent--full-timer monk-agent--etcd-timer))

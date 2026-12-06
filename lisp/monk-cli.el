@@ -407,7 +407,8 @@ not a verdict on anything."
   (let* ((parts nil)
          (unselected (monk-run-unselected-count run))
          (offline (monk-run-offline-count run))
-         (refused (monk-run-refused-count run)))
+         (refused (monk-run-refused-count run))
+         (updates (monk-run-pending-updates-count run)))
     ;; a dry run says so first: on a clean host its counts are all
     ;; kept and read exactly like an apply otherwise
     (when (monk-run-dry-run run)
@@ -420,6 +421,7 @@ not a verdict on anything."
     (concat (string-join (nreverse parts) "  ")
             (if (> offline 0) (monk-cli--color "90" (format "  offline: %d" offline)) "")
             (if (> refused 0) (monk-cli--color "33" (format "  refused: %d" refused)) "")
+            (if (> updates 0) (monk-cli--color "36" (format "  updates: %d" updates)) "")
             (if (> unselected 0)
                 (monk-cli--color "90" (format "  partial: %d of %d" (- (length (monk-run-results run)) unselected)
                                               (length (monk-run-results run))))
@@ -555,6 +557,37 @@ stopped first."
   (setq monk-cli--keys-bindings nil
         monk-cli--keys-note nil)
   (remove-hook 'kill-emacs-hook #'monk-cli-keys-stop))
+
+;;;; A command with the terminal
+;;
+;; A package upgrade may ask: sudo for a password, apt about a
+;; configuration file.  Such a command gets the terminal itself, as the
+;; user's shell would give it: the key reader is stopped, so the line
+;; discipline is back to normal and no `cat' competes for the keys, the
+;; status line is cleared, and `sh' opens the terminal device on the
+;; command's standard streams.  The reader comes back after, with the
+;; same bindings.
+
+(defun monk-cli-run-on-terminal (command)
+  "Run shell COMMAND with the terminal as its input and output.
+Return its exit code.  Blocks until it ends; the user is at the
+keyboard, having asked for it.  Return nil, and run nothing, when
+standard error is not a terminal."
+  (let ((device (monk-cli-stderr-device))
+        (bindings monk-cli--keys-bindings)
+        (note monk-cli--keys-note))
+    (when device
+      (monk-cli-keys-stop)
+      (monk-cli--erase-status)
+      (unwind-protect
+          ;; the subshell takes the redirections for the whole of
+          ;; COMMAND, which may be a list; appended bare they would
+          ;; bind to its last simple command only
+          (call-process "sh" nil nil nil "-c"
+                        (format "( %s ) <%s >%s 2>&1" command
+                                (shell-quote-argument device) (shell-quote-argument device)))
+        (when bindings
+          (monk-cli-keys-start bindings note))))))
 
 ;;;; Enable
 

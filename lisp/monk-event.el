@@ -249,6 +249,20 @@ A plain string, from an older event, becomes one rendered entry."
     (change . ,(format "%s" action))
     (action . ,(format "%s" action))))
 
+(defun monk-event-upgrade (host manager packages exit-code)
+  "Return the event alist for an upgrade of PACKAGES through MANAGER on HOST.
+EXIT-CODE is what the manager's command returned; a string when it
+died of a signal."
+  `((rgi . ,monk-event-version)
+    (event . "upgrade")
+    (tag . ,(monk-event-tag "upgrade" host manager))
+    (ts . ,(monk-event--time))
+    (host . ,host)
+    (manager . ,manager)
+    (packages . ,(vconcat packages))
+    (exit_code . ,(if (integerp exit-code) exit-code (format "%s" exit-code)))
+    (ok . ,(if (eql exit-code 0) t :false))))
+
 (defun monk-event-agent-start (host)
   "Return the event alist for an agent that came up on HOST."
   `((rgi . ,monk-event-version)

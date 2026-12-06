@@ -1,0 +1,401 @@
+;;; monk-updates.el --- What the package managers could upgrade  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Teodor Zlatanov
+
+;; Author: Teodor Zlatanov <tzz@lifelogs.com>
+;; Keywords: tools, unix
+
+;; Licensed under the Apache License, Version 2.0 (the "License");
+;; you may not use this file except in compliance with the License.
+;; You may obtain a copy of the License at
+;;
+;;     http://www.apache.org/licenses/LICENSE-2.0
+;;
+;; Unless required by applicable law or agreed to in writing, software
+;; distributed under the License is distributed on an "AS IS" BASIS,
+;; WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+;; See the License for the specific language governing permissions and
+;; limitations under the License.
+
+;;; Commentary:
+
+;; A policy names the packages a machine must have; the package
+;; managers also know about updates nobody asked for.  Monk does not
+;; apply those on its own.  Once per run, after the policy acted, this
+;; library asks every manager a package resource drove in that run
+;; what it could upgrade, asks Emacs the same about its packages, and
+;; leaves the answer on the run.  The summary line counts it, the
+;; agent shows the count on its watching line, `p' on the agent's
+;; terminal lists it, and `U' upgrades it there, with the terminal
+;; attached so a password prompt or a question can be answered.
+;;
+;; Sources are functions of a machine, a run, and its nodes, returning
+;; `monk-update-group's.  The package manager source reuses the
+;; resources of the run: their class-init refreshed the index (brew
+;; update, apt-get update) moments earlier, so `brew outdated' and the
+;; apt simulation are cheap and current.  The Emacs source runs a child
+;; `emacs --batch' on the machine, because package state lives there,
+;; and reads one marked line back.
+
+;;; Code:
+
+(require 'monk)
+(require 'monk-package)
+
+(defcustom monk-updates-exclude nil
+  "Regexps; a package whose name matches one is never reported or upgraded.
+For packages another mechanism owns: a formula the policy builds from
+source, for example, which a `brew upgrade' would build again under the
+agent."
+  :type '(repeat regexp)
+  :group 'monk)
+
+(defcustom monk-updates-emacs t
+  "When non-nil, ask Emacs on each machine about its package updates.
+The question goes to a child `monk-updates-emacs-program' in batch,
+with `monk-updates-emacs-setup-file' loaded first.  Packages from the
+archives are compared with the archive contents after a refresh; a
+package installed from version control is fetched and counts the
+commits it is behind its upstream."
+  :type 'boolean
+  :group 'monk)
+
+(defcustom monk-updates-emacs-program "emacs"
+  "The Emacs that answers about packages on a machine, found on its PATH."
+  :type 'string
+  :group 'monk)
+
+(defcustom monk-updates-emacs-setup-file nil
+  "A file the child Emacs loads before it reads the package state, or nil.
+The child runs in batch with no init file, so it knows only the
+default archives and `package-user-dir'.  Point this at the file that
+sets `package-archives', `package-archive-priorities', and
+`package-user-dir' for the user: an early-init file does.  The path is
+as the machine sees it; `~' expands there."
+  :type '(choice (const nil) file)
+  :group 'monk)
+
+(defcustom monk-updates-sources
+  '(monk-updates-from-package-managers monk-updates-from-emacs)
+  "Functions that find pending updates on a machine.
+Each takes the machine, the run, and the run's nodes, and returns a
+list of `monk-update-group'.  A function that signals is logged and
+skipped; the others still answer."
+  :type '(repeat function)
+  :group 'monk)
+
+(defconst monk-updates-emacs-marker "MONK-UPDATES"
+  "The word that starts the line the child Emacs prints its answer on.
+Monk merges the child's output streams, and package.el talks on
+standard error, so the answer is found by this marker, not by position.")
+
+(defconst monk-updates-emacs-archive-label "emacs"
+  "Group label for Emacs packages installed from an archive.")
+
+(defconst monk-updates-emacs-vc-label "emacs vc"
+  "Group label for Emacs packages installed from version control.")
+
+(defconst monk-updates-ran-statuses
+  (list monk-status-kept monk-status-repaired monk-status-partial
+        monk-status-failed monk-status-would-repair)
+  "Result statuses that mean a resource's check ran against the machine.
+A package resource in one of these refreshed its manager's index in
+the class-init, so the manager's answer about updates is current.")
+
+(cl-defstruct (monk-update-group (:constructor monk-update-group-create)
+                                 (:copier nil))
+  "Pending updates of one manager on one machine."
+  machine     ; the `monk-machine'
+  label       ; "brew", "brew cask", "apt", "emacs", "emacs vc"
+  entries     ; list of (NAME . DETAIL); DETAIL is a string or nil
+  upgrader)   ; function of the machine and a name list; returns the shell command that upgrades them there
+
+(defun monk-update-group-names (group)
+  "Return the package names of GROUP."
+  (mapcar #'car (monk-update-group-entries group)))
+
+(defun monk-updates-count (groups)
+  "Return how many updates GROUPS hold in all."
+  (apply #'+ 0 (mapcar (lambda (g) (length (monk-update-group-entries g))) groups)))
+
+(defun monk-updates-excluded-p (name)
+  "Return non-nil when NAME matches one of `monk-updates-exclude'."
+  (seq-some (lambda (regexp) (string-match-p regexp name)) monk-updates-exclude))
+
+(defun monk-updates-filter (entries &optional held)
+  "Return ENTRIES without the HELD names and the `monk-updates-exclude' matches."
+  (seq-remove (lambda (entry)
+                (or (member (car entry) held)
+                    (monk-updates-excluded-p (car entry))))
+              entries))
+
+;;;; Collecting, once per run
+
+(defun monk-updates-collect (run nodes)
+  "Find the pending updates on every reachable machine of RUN and record them.
+NODES are the run's nodes.  Runs from `monk-run-finish-functions'.
+Leaves the groups under `monk-run-pending-updates-key', their count,
+and the mark that the check ran, in the run's context.
+
+Only a full apply looks: a dry run and a partial run (a watch's drift
+run, `:only', tags) leave the context alone, so a plan from a session
+or a drift run every few seconds does not refresh archives and fetch
+repositories each time.  The agent's hourly converge is the cadence."
+  (when (and (not (monk-run-dry-run run))
+             (zerop (monk-run-unselected-count run)))
+    (let ((groups nil))
+      (dolist (m (monk-run-machines run))
+        (unless (assoc (oref m name) (monk-run-unreachable run))
+          (dolist (source monk-updates-sources)
+            (condition-case err
+                (setq groups (append groups (funcall source m run nodes)))
+              (error (monk-log 'warn "%s: updates source %s: %s"
+                               (oref m name) source (error-message-string err)))))))
+      (monk-run-context-put monk-run-pending-updates-key groups run)
+      (monk-run-context-put 'pending-updates-count (monk-updates-count groups) run)
+      (monk-run-context-put 'pending-updates-checked t run)
+      groups)))
+
+(add-hook 'monk-run-finish-functions #'monk-updates-collect)
+
+;;;; Source: the package managers the run drove
+
+(defun monk-updates--ran-p (node)
+  "Return non-nil when NODE's resource ran its check this run."
+  (let ((result (monk-node-result node)))
+    (and result (memq (monk-result-status result) monk-updates-ran-statuses))))
+
+(defun monk-updates--manager-key (resource)
+  "Return what tells RESOURCE's manager from the others.
+Its class; for brew, whether it is about casks."
+  (cons (eieio-object-class-name resource)
+        (and (cl-typep resource 'monk-brew-resource) (oref resource cask))))
+
+(defun monk-updates--manager-label (resource)
+  "Return the group label for RESOURCE's manager."
+  (concat (monk-resource-type resource)
+          (if (and (cl-typep resource 'monk-brew-resource) (oref resource cask)) " cask" "")))
+
+(defun monk-updates-from-package-managers (m _run nodes)
+  "Return a group per package manager a resource of NODES drove on M this run."
+  (let ((seen nil) (groups nil))
+    (dolist (node nodes)
+      (let ((resource (monk-node-resource node)))
+        (when (and (eq (monk-node-machine node) m)
+                   (cl-typep resource 'monk-package-resource)
+                   (monk-updates--ran-p node))
+          (let ((key (monk-updates--manager-key resource)))
+            (unless (member key seen)
+              (push key seen)
+              (let ((group (monk-updates-manager-group resource m)))
+                (when group (push group groups))))))))
+    (nreverse groups)))
+
+(defun monk-updates-manager-group (resource m)
+  "Return the pending updates of RESOURCE's manager on M as a group, nil when none.
+A probe copy of RESOURCE asks the manager; held packages and
+`monk-updates-exclude' matches are left out."
+  (let* ((probe (clone resource :name (format "updates %s" (monk-updates--manager-label resource))
+                       :packages nil :state 'latest))
+         (held (monk-package-held-names probe m))
+         (entries (monk-updates-filter (monk-package-updates probe m)
+                                       (if (eq held 'unsupported) nil held))))
+    (and entries
+         (monk-update-group-create
+          :machine m :label (monk-updates--manager-label probe) :entries entries
+          :upgrader (lambda (machine names) (monk-updates-package-command probe machine names))))))
+
+(defun monk-updates-shell-command (program args &optional sudo environment)
+  "Return PROGRAM with ARGS as one shell command line.
+With SUDO, under sudo; ENVIRONMENT entries, VAR=VALUE strings, go
+through env, after sudo so they reach the command itself."
+  (concat (if sudo "sudo " "")
+          (if environment (concat "env " (mapconcat #'shell-quote-argument environment " ") " ") "")
+          (mapconcat #'shell-quote-argument (cons program args) " ")))
+
+(defun monk-updates-package-command (resource machine names)
+  "Return the shell command that upgrades NAMES with RESOURCE's manager on MACHINE.
+The same command the resource would run for state `latest', as a line
+for a terminal: the :sudo keyword becomes sudo, :timeout is dropped,
+the manager's environment goes through env."
+  (let ((command (monk-package-command resource machine 'upgrade names)))
+    (unless command
+      (signal 'monk-resource-error
+              (list (format "%s cannot upgrade packages" (monk-resource-type resource)))))
+    (pcase-let ((`(,args ,sudo ,_input ,_directory ,_timeout) (monk-exec--split-args (cdr command))))
+      (monk-updates-shell-command (car command) args sudo (monk-package-environment resource)))))
+
+;;;; Source: Emacs packages
+
+(defun monk-updates-emacs-form (operation &optional names vc-names)
+  "Return the form, as a string, a child Emacs evaluates for OPERATION.
+`pending' prints the updates found on one `monk-updates-emacs-marker'
+line: a list of (LABEL NAME DETAIL).  `upgrade' upgrades NAMES from
+the archives and VC-NAMES from their repositories, both lists of
+symbols, then prints the marker with `done'.  Both load
+`monk-updates-emacs-setup-file' first and refresh the archive contents."
+  (let ((setup (and monk-updates-emacs-setup-file
+                    `((load ,monk-updates-emacs-setup-file nil t)))))
+    (prin1-to-string
+     (pcase operation
+       ('pending
+        `(progn
+           (require 'package)
+           (require 'vc-git)
+           ,@setup
+           (package-initialize)
+           (condition-case err
+               (package-refresh-contents)
+             (error (message "monk-updates: refresh failed: %s" (error-message-string err))))
+           (let ((found nil))
+             (dolist (name (package--upgradeable-packages))
+               (let ((installed (cadr (assq name package-alist)))
+                     (available (cadr (assq name package-archive-contents))))
+                 (when (and installed available (not (package-vc-p installed)))
+                   (push (list ,monk-updates-emacs-archive-label (symbol-name name)
+                               (format "%s -> %s"
+                                       (package-version-join (package-desc-version installed))
+                                       (package-version-join (package-desc-version available))))
+                         found))))
+             (dolist (entry package-alist)
+               (let* ((desc (cadr entry))
+                      (dir (and (package-vc-p desc) (package-desc-dir desc))))
+                 (when (and dir (file-directory-p dir) (eq (vc-responsible-backend dir t) 'Git))
+                   (let ((default-directory dir))
+                     (with-temp-buffer
+                       (vc-git-command (current-buffer) t nil "fetch" "--quiet")
+                       (erase-buffer)
+                       (when (eql 0 (vc-git-command (current-buffer) t nil
+                                                    "rev-list" "--count" "HEAD..@{upstream}"))
+                         (let ((behind (string-to-number (buffer-string))))
+                           (when (> behind 0)
+                             (push (list ,monk-updates-emacs-vc-label (symbol-name (car entry))
+                                         (format "%d commit%s behind" behind (if (= behind 1) "" "s")))
+                                   found)))))))))
+             (princ (format "\n%s %S\n" ,monk-updates-emacs-marker (nreverse found))))))
+       ('upgrade
+        `(progn
+           (require 'package)
+           ,@setup
+           (package-initialize)
+           (package-refresh-contents)
+           (dolist (name ',names)
+             (package-upgrade name))
+           (dolist (name ',vc-names)
+             (let ((desc (cadr (assq name package-alist))))
+               (when desc (package-vc-upgrade desc))))
+           ;; `package-vc-upgrade' pulls through `vc-pull', which is
+           ;; asynchronous, and rebuilds the package when the pull
+           ;; ends; a batch Emacs must not exit under it
+           (let ((deadline (+ (float-time) 600)))
+             (while (and (seq-some #'process-live-p (process-list))
+                         (< (float-time) deadline))
+               (accept-process-output nil 0.2)))
+           (princ (format "\n%s done\n" ,monk-updates-emacs-marker))))
+       (_ (signal 'monk-argument-error (list "monk-updates-emacs-form: unknown operation" operation)))))))
+
+(defun monk-updates-emacs-read (output)
+  "Return the list the child Emacs printed after the marker in OUTPUT, or nil."
+  (when (string-match (concat "^" (regexp-quote monk-updates-emacs-marker) " \\(.*\\)$") output)
+    (car (read-from-string (match-string 1 output)))))
+
+(defun monk-updates-emacs-command (operation &optional names vc-names)
+  "Return the shell command that runs the child Emacs for OPERATION.
+NAMES and VC-NAMES are as in `monk-updates-emacs-form'."
+  (monk-updates-shell-command monk-updates-emacs-program
+                              (list "--batch" "--eval" (monk-updates-emacs-form operation names vc-names))))
+
+(defun monk-updates-from-emacs (m _run _nodes)
+  "Return the pending Emacs package updates on M, as up to two groups.
+Nothing when `monk-updates-emacs' is off or M has no
+`monk-updates-emacs-program'."
+  (when (and monk-updates-emacs
+             (null (monk-program-available-p m monk-updates-emacs-program)))
+    (let* ((setup monk-updates-emacs-setup-file)
+           (exec (and (or (null setup)
+                          (file-exists-p (monk-machine-path m setup))
+                          (progn (monk-log 'warn "%s: emacs package check skipped: %s is not there"
+                                           (oref m name) setup)
+                                 nil))
+                      (monk-exec m monk-updates-emacs-program "--batch" "--eval"
+                                 (monk-updates-emacs-form 'pending))))
+           (found (and exec (monk-updates-emacs-read (monk-exec-output exec)))))
+      (cond
+       ((null exec) nil)
+       ((not (monk-exec-ok-p exec))
+        (monk-log 'warn "%s: emacs package check exited %d: %s" (oref m name)
+                  (monk-exec-exit-code exec)
+                  (car (last (split-string (string-trim (monk-exec-output exec)) "\n"))))
+        nil)
+       (t
+        (let ((archive (monk-updates-filter
+                        (mapcar #'cdr (seq-filter (lambda (e) (equal (car e) monk-updates-emacs-archive-label)) found))))
+              (vc (monk-updates-filter
+                   (mapcar #'cdr (seq-filter (lambda (e) (equal (car e) monk-updates-emacs-vc-label)) found)))))
+          (delq nil
+                (list (and archive
+                           (monk-update-group-create
+                            :machine m :label monk-updates-emacs-archive-label
+                            :entries (mapcar (lambda (e) (cons (car e) (cadr e))) archive)
+                            :upgrader (lambda (_machine names)
+                                        (monk-updates-emacs-command 'upgrade (mapcar #'intern names) nil))))
+                      (and vc
+                           (monk-update-group-create
+                            :machine m :label monk-updates-emacs-vc-label
+                            :entries (mapcar (lambda (e) (cons (car e) (cadr e))) vc)
+                            :upgrader (lambda (_machine names)
+                                        (monk-updates-emacs-command 'upgrade nil (mapcar #'intern names)))))))))))))
+
+;;;; Upgrading on a terminal
+
+(defun monk-updates-upgrade-command (group)
+  "Return the shell command that upgrades everything in GROUP on its machine.
+For a remote machine the command is wrapped in `ssh -t', so the
+terminal that runs it reaches the far side: sudo can ask its password
+there, and a package manager its questions."
+  (let* ((m (monk-update-group-machine group))
+         (command (funcall (monk-update-group-upgrader group) m (monk-update-group-names group))))
+    (monk-updates-terminal-command m command)))
+
+(defun monk-updates-terminal-command (m command)
+  "Return COMMAND, a shell line, as the terminal must run it to reach M.
+On the local host that is COMMAND itself; a remote machine gets
+`ssh -t [-p PORT] [USER@]ADDRESS -- COMMAND'."
+  (if (monk-machine-local-p m)
+      command
+    (mapconcat #'shell-quote-argument
+               (append (list monk-network-ssh-program "-t")
+                       (and (oref m port) (list "-p" (format "%s" (oref m port))))
+                       (list (concat (if (oref m user) (concat (oref m user) "@") "") (oref m address))
+                             "--" command))
+               " ")))
+
+;;;; Text
+
+(defun monk-updates-lines (groups &optional time)
+  "Return GROUPS as text lines: a heading, then one line per group.
+TIME, when given, is when the groups were found; the heading says how
+long ago that was."
+  (if (null groups)
+      (list (format "no pending updates%s"
+                    (if time (format " as of %s" (format-time-string "%H:%M" time)) "")))
+    (let ((machine-width (apply #'max 0 (mapcar (lambda (g) (string-width (oref (monk-update-group-machine g) name))) groups)))
+          (label-width (apply #'max 0 (mapcar (lambda (g) (string-width (monk-update-group-label g))) groups))))
+      (cons (format "%d pending update%s%s"
+                    (monk-updates-count groups) (if (= 1 (monk-updates-count groups)) "" "s")
+                    (if time
+                        (format " as of %s (%s ago)" (format-time-string "%H:%M" time)
+                                (monk-format-duration (float-time (time-since time))))
+                      ""))
+            (mapcar (lambda (g)
+                      (format "  %s  %s  %3d  %s"
+                              (string-pad (oref (monk-update-group-machine g) name) machine-width)
+                              (string-pad (monk-update-group-label g) label-width)
+                              (length (monk-update-group-entries g))
+                              (mapconcat (lambda (e) (if (cdr e) (format "%s %s" (car e) (cdr e)) (car e)))
+                                         (monk-update-group-entries g) ", ")))
+                    groups)))))
+
+(monk-note-load 'monk-updates)
+(provide 'monk-updates)
+;;; monk-updates.el ends here

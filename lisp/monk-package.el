@@ -121,6 +121,23 @@ last component.")
   (signal 'monk-resource-error
           (list (format "%s: state latest is not supported for %s" (oref r name) (monk-resource-type r)))))
 
+(cl-defgeneric monk-package-updates (resource machine)
+  "Return the updates RESOURCE's manager has for MACHINE: (NAME . DETAIL) pairs.
+DETAIL is a short string such as \"7.1 -> 7.1.1\", or nil when the
+manager does not say.  The default pairs `monk-package-outdated-names'
+with nil; brew and apt read the versions.  For `monk-updates', which
+reports what could be upgraded without upgrading it.")
+
+(cl-defmethod monk-package-updates ((r monk-package-resource) (m monk-machine))
+  (mapcar (lambda (name) (cons name nil)) (monk-package-outdated-names r m)))
+
+(defun monk-package-version-detail (old new)
+  "Return the DETAIL string for an update from version OLD to NEW.
+OLD nil or empty, a package that is new on the machine, gives \"-> NEW\"."
+  (if (or (null old) (string-empty-p old))
+      (format "-> %s" new)
+    (format "%s -> %s" old new)))
+
 (defun monk-package--installed (r m)
   "Return the installed names for R on M, cached for the run per class."
   (monk-with-run-cache (list 'package-installed (oref m name) (eieio-object-class-name r))
@@ -422,6 +439,28 @@ other failure falls back to `brew list', which knows no aliases."
   "The names `brew outdated' lists, formulae or casks as R is."
   (monk-exec-lines m monk-brew-program "outdated" "--quiet" (if (oref r cask) "--cask" "--formula")))
 
+(defun monk-brew-parse-outdated (output)
+  "Return (NAME . DETAIL) pairs from `brew outdated --verbose' OUTPUT.
+A formula line reads `NAME (OLD) < NEW', a cask line `NAME (OLD) != NEW';
+either becomes NAME with \"OLD -> NEW\".  A line brew prints in another
+shape keeps its first word and no detail."
+  (delq nil
+        (mapcar (lambda (line)
+                  (let ((line (string-trim line)))
+                    (cond
+                     ((string-empty-p line) nil)
+                     ((string-match "\\`\\([^ ]+\\) (\\([^)]*\\)) \\(?:<\\|!=\\) \\([^ ,]+\\)" line)
+                      (cons (match-string 1 line)
+                            (monk-package-version-detail (match-string 2 line) (match-string 3 line))))
+                     (t (cons (car (split-string line "[ \t]+" t)) nil)))))
+                (split-string output "\n" t))))
+
+(cl-defmethod monk-package-updates ((r monk-brew-resource) (m monk-machine))
+  "The names and versions `brew outdated --verbose' lists, formulae or casks."
+  (monk-brew-parse-outdated
+   (monk-exec-output (monk-exec m monk-brew-program "outdated" "--verbose"
+                                (if (oref r cask) "--cask" "--formula")))))
+
 (cl-defmethod monk-package-held-names ((_r monk-brew-resource) (m monk-machine))
   (monk-exec-lines m monk-brew-program "list" "--pinned"))
 
@@ -704,12 +743,25 @@ path.  NAME is the link, usually /Applications/Name.app."
                           (`(,name "installed") name)))
                       (split-string (monk-exec-output exec) "\n" t)))))
 
-(cl-defmethod monk-package-outdated-names ((_r monk-apt-resource) (m monk-machine))
+(defun monk-apt-parse-upgrade-simulation (output)
+  "Return (NAME . DETAIL) pairs from the Inst lines of an apt upgrade simulation.
+OUTPUT is what `apt-get -s upgrade' printed.
+A line reads `Inst NAME [OLD] (NEW ORIGIN [ARCH])'; a new dependency
+has no [OLD] and gets \"-> NEW\"."
+  (delq nil (mapcar (lambda (line)
+                      (when (string-match "\\`Inst \\([^ ]+\\)\\(?: \\[\\([^]]*\\)\\]\\)? (\\([^ )]+\\)" line)
+                        (cons (match-string 1 line)
+                              (monk-package-version-detail (or (match-string 2 line) "") (match-string 3 line)))))
+                    (split-string output "\n" t))))
+
+(cl-defmethod monk-package-updates ((_r monk-apt-resource) (m monk-machine))
+  "Packages `apt-get -s upgrade' would upgrade, with both versions."
+  (monk-apt-parse-upgrade-simulation
+   (monk-exec-output (monk-exec m monk-apt-program "-s" "upgrade" "-q"))))
+
+(cl-defmethod monk-package-outdated-names ((r monk-apt-resource) (m monk-machine))
   "Packages `apt-get -s upgrade' would upgrade: the Inst lines of a simulation."
-  (let ((exec (monk-exec m monk-apt-program "-s" "upgrade" "-q")))
-    (delq nil (mapcar (lambda (line)
-                        (and (string-match "\\`Inst \\([^ ]+\\)" line) (match-string 1 line)))
-                      (split-string (monk-exec-output exec) "\n" t)))))
+  (mapcar #'car (monk-package-updates r m)))
 
 (cl-defmethod monk-package-held-names ((_r monk-apt-resource) (m monk-machine))
   (monk-exec-lines m "apt-mark" "showhold"))
