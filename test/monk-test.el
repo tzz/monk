@@ -32,6 +32,13 @@
 (require 'monk-inventory)
 (require 'monk-repo)
 (require 'monk-cli)
+(require 'monk-updates)
+
+;; The Emacs package check would run a child Emacs against this user's
+;; own package directory at the end of every full converge below.
+;; Tests never read personal files; the one test of that source binds
+;; it on with a fake program.
+(setq monk-updates-emacs nil)
 
 (defconst monk-test-fake-facts
   '((kernel . "Linux") (arch . "x86_64") (nodename . "testbox.local")
@@ -1794,7 +1801,10 @@ verbs; the commands run with sudo and the installed cache clears."
 forgets it so the next pass asks again."
   (let ((m (monk-test-machine))
         (monk-log-level nil)
-        (monk-apt-update nil))
+        (monk-apt-update nil)
+        ;; the pending-updates check after the run asks the manager
+        ;; two more things; this test counts the resource's own calls
+        (monk-updates-sources nil))
     (cl-letf (((symbol-function 'monk-exec)
                (monk-test-fake-package-manager '((("dpkg-query") . "a installed\n")))))
       (let ((run (monk-converge m (lambda (_m)
@@ -8870,7 +8880,7 @@ the loop, and no reader is started off a terminal or when the option is off."
     (cl-letf (((symbol-function 'monk-agent--full-converge-1)
                (lambda (_policy timed) (push monk-agent--run-origin origins) (push timed converges)))
               ((symbol-function 'monk-cli-print-line) (lambda (text) (push text printed))))
-      (should (equal '(?g ?q) (mapcar #'car (monk-agent-key-bindings))))
+      (should (equal '(?g ?p ?U ?q) (mapcar #'car (monk-agent-key-bindings))))
       ;; g: a timed converge (reload first), tagged with the key
       (funcall (nth 1 (assq ?g (monk-agent-key-bindings))))
       (should (equal '(t) converges))
@@ -9019,6 +9029,297 @@ When a run is on, the repath is retried shortly after instead."
         (monk-agent--source-repath)
         (should (= 2 starts))
         (should (equal (list (file-truename (concat dir "v2/"))) monk-agent--source-dirs))))))
+
+;;;; Pending updates
+
+(ert-deftest monk-test-package-updates-parsers ()
+  "brew outdated --verbose and the apt simulation give names with both versions."
+  (should (equal '(("ffmpeg" . "7.1 -> 7.1.1") ("node" . "23.1.0, 23.1.1 -> 23.2.0")
+                   ("ghostty" . "1.1.0 -> 1.1.2") ("odd" . nil))
+                 (monk-brew-parse-outdated
+                  "ffmpeg (7.1) < 7.1.1\nnode (23.1.0, 23.1.1) < 23.2.0\nghostty (1.1.0) != 1.1.2\nodd line here\n\n")))
+  (should (equal '(("libfoo" . "1.2-1 -> 1.2-2") ("newdep" . "-> 0.9"))
+                 (monk-apt-parse-upgrade-simulation
+                  (concat "Reading package lists...\n"
+                          "Inst libfoo [1.2-1] (1.2-2 Debian:12.5/stable [arm64])\n"
+                          "Inst newdep (0.9 Debian:stable [all])\n"
+                          "Conf libfoo (1.2-2 Debian:12.5/stable [arm64])\n"))))
+  (should (equal "-> 2" (monk-package-version-detail nil "2")))
+  (should (equal "1 -> 2" (monk-package-version-detail "1" "2")))
+  (should (equal '("libfoo" "newdep")
+                 (cl-letf (((symbol-function 'monk-exec)
+                            (lambda (&rest _) (monk-exec-create :exit-code 0 :output "Inst libfoo [1] (2 x)\nInst newdep (3 y)\n"))))
+                   (monk-package-outdated-names (monk-apt-resource :name "a" :packages nil) (monk-test-machine))))))
+
+(ert-deftest monk-test-updates-collected-after-a-full-converge ()
+  "A full apply asks each manager a resource drove what it could upgrade.
+Held and excluded names are left out, the run carries the groups and
+the count, the summary line shows it, the upgrade command is the
+resource's own as a terminal line.  A dry run and a partial run do
+not look."
+  (let* ((m (monk-test-machine)) (monk-log-level nil) (calls nil)
+         (monk-updates-exclude '("\\`emacs-plus@"))
+         (monk-updates-emacs nil)
+         (installed "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}"))
+    (cl-letf (((symbol-function 'monk-exec)
+               (lambda (_m program &rest args)
+                 (let ((plain (seq-take-while #'stringp args)))
+                   (push (cons program plain) calls)
+                   (pcase (cons program plain)
+                     (`("brew" "info" "--json=v2" "--installed") (monk-exec-create :exit-code 0 :output installed))
+                     (`("brew" "outdated" "--verbose" "--formula")
+                      (monk-exec-create :exit-code 0 :output "ffmpeg (7.1) < 7.1.1\nnode (23.1.0) < 23.2.0\nemacs-plus@32 (32.0.50) < 32.0.51\npinned-one (1) < 2\n"))
+                     (`("brew" "list" "--pinned") (monk-exec-create :exit-code 0 :output "pinned-one\n"))
+                     (_ (monk-exec-create :exit-code 0 :output ""))))))
+              ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
+              ((symbol-function 'monk-network-up-p) (lambda () t))
+              ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
+      (let* ((run (monk-converge m (lambda (_m) (monk-brew "set" '("jq") :classes nil)) :passes 1))
+             (groups (monk-run-pending-updates run)))
+        (should (eq 'kept (monk-test-status run "set")))
+        (should (monk-run-pending-updates-checked-p run))
+        (should (= 1 (length groups)))
+        (should (equal "brew" (monk-update-group-label (car groups))))
+        (should (equal '(("ffmpeg" . "7.1 -> 7.1.1") ("node" . "23.1.0 -> 23.2.0"))
+                       (monk-update-group-entries (car groups))))
+        (should (= 2 (monk-run-pending-updates-count run)))
+        (should (string-match-p "updates: 2" (monk-cli-summary-line run)))
+        (should (equal "env HOMEBREW_NO_AUTO_UPDATE\\=1 brew upgrade ffmpeg node"
+                       (monk-updates-upgrade-command (car groups))))
+        ;; one question per manager, whatever the number of resources
+        (should (= 1 (seq-count (lambda (c) (equal c '("brew" "outdated" "--verbose" "--formula"))) calls)))
+        (let ((lines (monk-updates-lines groups)))
+          (should (string-match-p "\\`2 pending updates\\'" (car lines)))
+          (should (equal "  testbox  brew    2  ffmpeg 7.1 -> 7.1.1, node 23.1.0 -> 23.2.0" (cadr lines))))
+        (should (equal '("no pending updates") (monk-updates-lines nil))))
+      ;; a dry run does not look
+      (setq calls nil)
+      (let ((run (monk-converge m (lambda (_m) (monk-brew "set" '("jq") :classes nil)) :passes 1 :dry-run t)))
+        (should-not (monk-run-pending-updates-checked-p run))
+        (should (= 0 (monk-run-pending-updates-count run)))
+        (should-not (string-match-p "updates:" (monk-cli-summary-line run)))
+        (should-not (seq-find (lambda (c) (equal (cadr c) "outdated")) calls)))
+      ;; nor a partial run
+      (setq calls nil)
+      (let ((run (monk-orchestrate (list m) (lambda (_m)
+                                              (monk-brew "set" '("jq") :classes nil)
+                                              (monk-brew "other" '("rg") :classes nil))
+                                   :passes 1 :only (list (cons "testbox" "set")))))
+        (should-not (monk-run-pending-updates-checked-p run))
+        (should-not (seq-find (lambda (c) (equal (cadr c) "outdated")) calls))))))
+
+(ert-deftest monk-test-updates-terminal-command-reaches-a-remote-machine ()
+  "A remote group's command is wrapped in ssh -t with the machine's user and port;
+sudo and the environment come before the manager's own line."
+  (let ((remote (monk-machine :name "pi" :address "pi.example" :user "admin" :port 2222))
+        (local (monk-test-machine)))
+    (should (equal "sudo apt-get install --only-upgrade -y -q a b" (monk-updates-terminal-command local "sudo apt-get install --only-upgrade -y -q a b")))
+    (should (equal "ssh -t -p 2222 admin\\@pi.example -- sudo\\ apt-get\\ install\\ a"
+                   (monk-updates-terminal-command remote "sudo apt-get install a")))
+    (should (equal "sudo env DEBIAN_FRONTEND\\=noninteractive apt-get install --only-upgrade -y -q a b"
+                   (monk-updates-package-command (monk-apt-resource :name "x" :packages nil) local '("a" "b"))))
+    (let ((monk-updates-exclude '("^lib")))
+      (should (equal '(("a" . nil)) (monk-updates-filter '(("a") ("libx") ("held")) '("held")))))))
+
+(ert-deftest monk-test-updates-emacs-source-through-a-fake-child ()
+  "The Emacs source runs the child, finds the marker in merged output, splits
+archive and VC packages into two groups, and each group's upgrade
+command names its packages in the child form."
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine))
+           (monk-log-level nil)
+           (program (concat dir "fake-emacs"))
+           (monk-updates-emacs t)
+           (monk-updates-emacs-program program)
+           (monk-updates-emacs-setup-file (concat dir "setup.el"))
+           (monk-updates-exclude '("\\`skipme\\'")))
+      (with-temp-file monk-updates-emacs-setup-file (insert ";; the archives would go here\n"))
+      (with-temp-file program
+        (insert "#!/bin/sh\necho 'Loading package...' >&2\n"
+                "printf '\\nMONK-UPDATES ((\"emacs\" \"magit\" \"4.1 -> 4.2\") (\"emacs\" \"skipme\" \"1 -> 2\") (\"emacs vc\" \"upiv\" \"3 commits behind\"))\\n'\n"))
+      (set-file-modes program #o755)
+      (let ((groups (monk-updates-from-emacs m nil nil)))
+        (should (equal '("emacs" "emacs vc") (mapcar #'monk-update-group-label groups)))
+        (should (equal '(("magit" . "4.1 -> 4.2")) (monk-update-group-entries (car groups))))
+        (should (equal '(("upiv" . "3 commits behind")) (monk-update-group-entries (cadr groups))))
+        (let ((archive (monk-updates-upgrade-command (car groups)))
+              (vc (monk-updates-upgrade-command (cadr groups))))
+          (should (string-prefix-p (concat (shell-quote-argument program) " --batch --eval ") archive))
+          (should (equal archive (monk-updates-emacs-command 'upgrade '(magit) nil)))
+          (should (equal vc (monk-updates-emacs-command 'upgrade nil '(upiv)))))
+        (let ((archive-form (monk-updates-emacs-form 'upgrade '(magit) nil))
+              (vc-form (monk-updates-emacs-form 'upgrade nil '(upiv))))
+          (should (string-match-p "(dolist (name '(magit)) (package-upgrade name))" archive-form))
+          (should (string-match-p (regexp-quote (format "(load %S nil t)" monk-updates-emacs-setup-file))
+                                  archive-form))
+          (should (string-match-p "(dolist (name '(upiv)) (let ((desc (cadr (assq name package-alist)))) (when desc (package-vc-upgrade desc))))" vc-form))
+          (should (string-match-p "package--upgradeable-packages" (monk-updates-emacs-form 'pending)))))
+      ;; a child that fails is logged, not an error, and gives no group
+      (with-temp-file program (insert "#!/bin/sh\necho 'Cannot open load file' >&2\nexit 255\n"))
+      (should-not (monk-updates-from-emacs m nil nil))
+      ;; a setup file that is not on the machine: skipped with a warning,
+      ;; the child is not run; back on the machine, it is
+      (with-temp-file program
+        (insert "#!/bin/sh\nprintf '\\nMONK-UPDATES ((\"emacs\" \"magit\" \"4.1 -> 4.2\"))\\n'\n"))
+      (let ((monk-updates-emacs-setup-file (concat dir "missing.el")))
+        (should-not (monk-updates-from-emacs m nil nil)))
+      (should (= 1 (length (monk-updates-from-emacs m nil nil))))
+      ;; off, or without the program, nothing runs
+      (let ((monk-updates-emacs nil)) (should-not (monk-updates-from-emacs m nil nil)))
+      (let ((monk-updates-emacs-program (concat dir "no-such-emacs")))
+        (should-not (monk-updates-from-emacs m nil nil))))))
+
+(ert-deftest monk-test-updates-emacs-child-reads-real-package-state ()
+  "The child form works in a real Emacs: a throwaway package directory with
+one archive package behind its archive and one VC checkout behind its
+upstream gives two groups; the upgrade command then upgrades both."
+  (skip-unless (executable-find "git"))
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine))
+           (monk-log-level nil)
+           (elpa (concat dir "elpa/"))
+           (archive (concat dir "archive/"))
+           (upstream (concat dir "upstream/"))
+           (setup (concat dir "setup.el"))
+           (emacs (expand-file-name invocation-name invocation-directory))
+           (monk-updates-emacs t)
+           (monk-updates-emacs-program emacs)
+           (monk-updates-emacs-setup-file setup)
+           (process-environment (append '("GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t"
+                                          "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t")
+                                        process-environment)))
+      ;; foo 1.0 installed, 1.1 in the archive
+      (make-directory (concat elpa "foo-1.0") t)
+      (with-temp-file (concat elpa "foo-1.0/foo-pkg.el")
+        (insert "(define-package \"foo\" \"1.0\" \"Foo\" 'nil)\n"))
+      (with-temp-file (concat elpa "foo-1.0/foo.el")
+        (insert ";;; foo.el --- Foo  -*- lexical-binding: t; -*-\n;; Version: 1.0\n(provide 'foo)\n;;; foo.el ends here\n"))
+      (make-directory archive t)
+      (with-temp-file (concat archive "archive-contents")
+        (insert "(1 (foo . [(1 1) nil \"Foo\" single]))\n"))
+      (with-temp-file (concat archive "foo-1.1.el")
+        (insert ";;; foo.el --- Foo  -*- lexical-binding: t; -*-\n;; Version: 1.1\n(provide 'foo)\n;;; foo.el ends here\n"))
+      ;; bar: a VC checkout one commit behind its upstream
+      (make-directory upstream t)
+      (let ((default-directory upstream))
+        (call-process "git" nil nil nil "init" "-q" "-b" "main")
+        (with-temp-file "bar.el"
+          (insert ";;; bar.el --- Bar  -*- lexical-binding: t; -*-\n;; Version: 0.1\n(provide 'bar)\n;;; bar.el ends here\n"))
+        (call-process "git" nil nil nil "add" "bar.el")
+        (call-process "git" nil nil nil "commit" "-q" "-m" "one"))
+      (call-process "git" nil nil nil "clone" "-q" upstream (concat elpa "bar"))
+      (with-temp-file (concat elpa "bar/bar-pkg.el")
+        (insert "(define-package \"bar\" \"0.1\" \"Bar\" 'nil :kind vc)\n"))
+      (let ((default-directory upstream))
+        (with-temp-file "bar.el" (insert ";;; bar.el --- Bar  -*- lexical-binding: t; -*-\n;; Version: 0.2\n(provide 'bar)\n;;; bar.el ends here\n"))
+        (call-process "git" nil nil nil "commit" "-q" "-a" "-m" "two"))
+      (with-temp-file setup
+        (insert (format "(setq package-user-dir %S package-archives '((\"local\" . %S)) package-check-signature nil)\n"
+                        elpa archive)))
+      (let ((groups (monk-updates-from-emacs m nil nil)))
+        (should (equal '("emacs" "emacs vc") (mapcar #'monk-update-group-label groups)))
+        (should (equal '(("foo" . "1.0 -> 1.1")) (monk-update-group-entries (car groups))))
+        (should (equal '(("bar" . "1 commit behind")) (monk-update-group-entries (cadr groups))))
+        ;; the upgrade commands, run without a terminal, do the upgrades
+        (dolist (group groups)
+          (should (= 0 (call-process "sh" nil nil nil "-c" (monk-updates-upgrade-command group)))))
+        (should (file-directory-p (concat elpa "foo-1.1")))
+        (should-not (file-directory-p (concat elpa "foo-1.0")))
+        (should (equal "two" (let ((default-directory (concat elpa "bar")))
+                               (string-trim (shell-command-to-string "git log -1 --format=%s")))))
+        ;; and nothing is pending after
+        (should-not (monk-updates-from-emacs m nil nil))))))
+
+(ert-deftest monk-test-cli-run-on-terminal-gives-the-command-the-terminal ()
+  "Under a pty, the command's output reaches the terminal, its read takes
+what is typed, and the key reader is back after it.  Linux `script'
+feeds the pty from stdin; the macOS one does not take a command this way."
+  (skip-unless (and (eq system-type 'gnu/linux) (executable-find "script")))
+  (monk-test-with-tmpdir dir
+    (let* ((check (concat dir "check.el"))
+           (emacs (expand-file-name invocation-name invocation-directory))
+           (lisp (file-name-directory (locate-library "monk-cli")))
+           (output nil))
+      (with-temp-file check
+        (insert ";; -*- lexical-binding: t; -*-\n"
+                "(require 'monk-cli)\n(monk-cli-enable)\n"
+                "(let ((reader (monk-cli-keys-start (list (list ?x #'ignore \"x\")))))\n"
+                "  (monk-cli-print-line (format \"reader before: %s\" (and reader t)))\n"
+                "  (let ((exit (monk-cli-run-on-terminal \"echo hello-from-tty; read -r line; echo got:$line\")))\n"
+                "    (monk-cli-print-line (format \"exit %s; reader after: %s\" exit\n"
+                "                                 (and (process-live-p monk-cli--keys-process) t))))\n"
+                "  (monk-cli-keys-stop))\n"))
+      (with-temp-buffer
+        (let ((default-directory dir))
+          (call-process "sh" nil t nil "-c"
+                        (format "(sleep 1; printf 'typed-line\\n'; sleep 1) | script -qfec %s /dev/null"
+                                (shell-quote-argument
+                                 (format "%s --batch --no-init-file -L %s -l %s"
+                                         (shell-quote-argument emacs) (shell-quote-argument lisp)
+                                         (shell-quote-argument check))))))
+        (setq output (replace-regexp-in-string "\r" "" (buffer-string))))
+      (should (string-match-p "^reader before: t$" output))
+      (should (string-match-p "^hello-from-tty$" output))
+      (should (string-match-p "^got:typed-line$" output))
+      (should (string-match-p "^exit 0; reader after: t$" output)))))
+
+(ert-deftest monk-test-agent-keys-p-and-U ()
+  "p prints the last snapshot; U queues during a run, else upgrades each group
+on the terminal, records an event per group, and converges after."
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine))
+           (printed nil) (ran nil) (converges 0)
+           (monk-agent-ledger-file (concat dir "events.ndjson"))
+           (monk-agent--policy #'ignore) (monk-agent--running t)
+           (monk-agent--converging nil) (monk-agent--converge-again nil)
+           (monk-agent--upgrade-queued nil)
+           (monk-agent--subscribers nil)
+           (group (monk-update-group-create
+                   :machine m :label "brew" :entries '(("ffmpeg" . "7.1 -> 7.1.1") ("node"))
+                   :upgrader (lambda (_machine names) (concat "brew upgrade " (string-join names " ")))))
+           (monk-agent--updates nil))
+      (cl-letf (((symbol-function 'monk-cli-print-line) (lambda (text) (push (substring-no-properties text) printed)))
+                ((symbol-function 'monk-cli-run-on-terminal) (lambda (command) (push command ran) 0))
+                ((symbol-function 'monk-agent--full-converge-1) (lambda (&rest _) (cl-incf converges))))
+        ;; before any converge looked
+        (monk-agent--key-updates)
+        (should (string-match-p "not checked yet" (car printed)))
+        (monk-agent--key-upgrade)
+        (should (string-match-p "nothing pending; the first converge asks" (car printed)))
+        (should-not ran)
+        ;; a snapshot: p lists it
+        (setq monk-agent--updates (cons (current-time) (list group)))
+        (setq printed nil)
+        (monk-agent--key-updates)
+        (should (= 2 (length printed)))
+        (should (string-match-p "2 pending updates as of" (cadr printed)))
+        (should (string-match-p "testbox  brew    2  ffmpeg 7.1 -> 7.1.1, node" (car printed)))
+        ;; U during a run: queued, served once the run is over
+        (let ((monk-agent--converging t))
+          (monk-agent--key-upgrade)
+          (should monk-agent--upgrade-queued)
+          (should-not ran)
+          (monk-agent--serve-queued-upgrade)
+          (should-not ran))
+        (monk-agent--serve-queued-upgrade)
+        (should (equal '("brew upgrade ffmpeg node") ran))
+        (should-not monk-agent--upgrade-queued)
+        (should-not monk-agent--updates)
+        (should (= 1 converges))
+        (should (seq-find (lambda (l) (string-match-p "testbox brew: done" l)) printed))
+        ;; the ledger has the upgrade event
+        (let ((events (with-temp-buffer
+                        (insert-file-contents (concat dir "events.ndjson"))
+                        (mapcar #'monk-event-parse (split-string (buffer-string) "\n" t)))))
+          (should (= 1 (length events)))
+          (should (equal "upgrade" (alist-get 'event (car events))))
+          (should (equal "brew" (alist-get 'manager (car events))))
+          (should (equal ["ffmpeg" "node"] (alist-get 'packages (car events))))
+          (should (eq t (alist-get 'ok (car events)))))
+        ;; the idle note and the key list
+        (setq monk-agent--updates (cons (current-time) (list group)))
+        (should (string-match-p "updates: 2" (substring-no-properties (monk-agent--updates-note))))
+        (should (equal '(?g ?p ?U ?q) (mapcar #'car (monk-agent-key-bindings))))))))
 
 (provide 'monk-test)
 ;;; monk-test.el ends here

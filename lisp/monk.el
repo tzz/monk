@@ -5,7 +5,7 @@
 ;; Author: Teodor Zlatanov <tzz@lifelogs.com>
 ;; Keywords: tools, unix, files, processes, comm
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 0.17.1
+;; Version: 0.18.0
 ;; URL: https://github.com/tzz/monk
 
 ;; Licensed under the Apache License, Version 2.0 (the "License");
@@ -82,18 +82,18 @@
 
 ;;;; Version
 
-(defconst monk-version "0.17.1"
+(defconst monk-version "0.18.0"
   "Monk's version.  Patch for small work, minor for a large ask.
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-05.1"
+(defconst monk-build "2026-12-06.1"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
 
 (defconst monk-libraries
-  '(monk monk-cell monk-file monk-system monk-package monk-sync monk-repo monk-inventory
+  '(monk monk-cell monk-file monk-system monk-package monk-updates monk-sync monk-repo monk-inventory
     monk-event monk-history monk-ui monk-watch monk-agent monk-cli monk-bridge
     monk-translate monk-embark monk-detach monk-connect monk-etcd monk-enroll monk-reload monk-testdrive monk-tutorial)
   "Every Monk library, for `monk-version'.")
@@ -296,6 +296,14 @@ Each is called with two arguments: EVENT, one of `run-start',
 `node-start', `node-end', `pass-end', `run-end', and DATA, a plist.
 `monk-ui' adds its display function here."
   :type 'hook)
+
+(defvar monk-run-finish-functions nil
+  "Functions called once per run, after its passes and listeners.
+Each takes the run and its nodes.  The run is still current, so the
+run context is open for reading and writing, and `run-end' progress
+has not been sent.  For work that reads the machines once the policy
+has acted, such as `monk-updates' asking the package managers what
+they could upgrade.  An error in a function is logged and ignored.")
 
 ;;;; Errors
 
@@ -4507,6 +4515,11 @@ POLICY and OPTIONS are recorded on the run so `monk-apply' can repeat it."
           (when (> fired 0)
             (monk-log 'info "%d listener(s) fired after convergence" fired))))
       (monk--collect-rescued ordered run)
+      (unless (monk-run-mock run)
+        (dolist (function monk-run-finish-functions)
+          (condition-case err
+              (funcall function run ordered)
+            (error (monk-log 'warn "run finish %s: %s" function (error-message-string err))))))
       (setq monk--current-run nil)
       (setf (monk-run-end-time run) (current-time))
       (monk-progress 'run-end :run run))
@@ -4753,6 +4766,25 @@ name turned an earlier resource away this run, so they did not knock."
   (seq-count (lambda (r) (and (monk-result-refused-p r)
                               (or (null machine) (equal (monk-result-machine r) machine))))
              (monk-run-results run)))
+
+(defconst monk-run-pending-updates-key 'pending-updates
+  "Run context key under which `monk-updates' leaves the pending updates.
+The value is a list of groups; see `monk-update-group'.  The key
+`pending-updates-checked' is set to t when the check ran at all, so a
+run that found nothing differs from a run that did not look.")
+
+(defun monk-run-pending-updates (run)
+  "Return the pending update groups RUN found, or nil.
+Nil also when no check ran: see `monk-run-pending-updates-checked-p'."
+  (monk-run-context-get monk-run-pending-updates-key run))
+
+(defun monk-run-pending-updates-checked-p (run)
+  "Return non-nil when RUN asked its machines about pending updates."
+  (monk-run-context-get 'pending-updates-checked run))
+
+(defun monk-run-pending-updates-count (run)
+  "Return how many package updates RUN found pending, over all machines."
+  (or (monk-run-context-get 'pending-updates-count run) 0))
 
 (defun monk-run-unselected-count (run &optional machine)
   "Return how many results of RUN, or of MACHINE, a partial run left out.

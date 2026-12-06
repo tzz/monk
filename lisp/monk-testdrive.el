@@ -375,8 +375,9 @@ so `~' in the policy lands there."
     (let ((off (delq nil (mapcar (lambda (sym)
                                    (and (get sym 'standard-value)
                                         (not (equal (symbol-value sym) (eval (car (get sym 'standard-value)) t)))
-                                        ;; the drive sets these two itself
-                                        (not (memq sym '(monk-log-level monk-ui-style)))
+                                        ;; the drive sets these itself; see
+                                        ;; `monk-testdrive--run-with-defaults'
+                                        (not (memq sym '(monk-log-level monk-ui-style monk-updates-emacs)))
                                         sym))
                                  (monk-testdrive-option-symbols)))))
       (monk-testdrive--check (null off) (format "customized: %S" off))))
@@ -696,12 +697,61 @@ so `~' in the policy lands there."
           (monk-cli--keys-filter nil "q")
           (monk-testdrive--checks
            (cons (equal '((t . "key g")) converges) (format "g: %S" converges))
-           (cons (seq-some (lambda (l) (and (string-match-p "\\`keys: `g' converge now  `q' stop after this run" l)
+           (cons (seq-some (lambda (l) (and (string-match-p "\\`keys: `g' converge now  `p' pending updates  `U' upgrade them here  `q' stop after this run" l)
                                              (string-suffix-p "`C-c' interrupts the autopilot at once" l)))
                            printed)
                  (format "?: %S" printed))
            (cons (null monk-agent--running) "q did not stop the loop")
-           (cons (null (monk-agent--keys-start)) "a reader started with no terminal")))))))
+           (cons (null (monk-agent--keys-start)) "a reader started with no terminal")))))
+    (monk-testdrive--step "agent" "pending updates: a full run asks each manager; p lists them, U upgrades on the terminal"
+      ;; brew is faked: the machine need not have it, and nothing is
+      ;; upgraded for real; the terminal is faked the same way
+      (let* ((printed nil) (ran nil) (converges 0)
+             (monk-updates-emacs nil)
+             (monk-updates-exclude '("\\`emacs-plus@"))
+             (monk-agent--updates nil) (monk-agent--upgrade-queued nil)
+             (monk-agent--converging nil) (monk-agent--policy #'ignore)
+             (monk-agent--subscribers nil)
+             (monk-agent-ledger-file (monk-testdrive--path "updates-events.ndjson"))
+             (installed "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}"))
+        (cl-letf (((symbol-function 'monk-exec)
+                   (lambda (_m program &rest args)
+                     (pcase (cons program (seq-take-while #'stringp args))
+                       (`("brew" "info" "--json=v2" "--installed") (monk-exec-create :exit-code 0 :output installed))
+                       (`("brew" "outdated" "--verbose" "--formula")
+                        (monk-exec-create :exit-code 0 :output "ffmpeg (7.1) < 7.1.1\nnode (23.1.0) < 23.2.0\nemacs-plus@32 (32.0.50) < 32.0.51\npinned (1) < 2\n"))
+                       (`("brew" "list" "--pinned") (monk-exec-create :exit-code 0 :output "pinned\n"))
+                       (_ (monk-exec-create :exit-code 0 :output "")))))
+                  ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
+                  ((symbol-function 'monk-network-up-p) (lambda () t))
+                  ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
+          (let* ((run (monk-converge (monk-testdrive--machine)
+                                     (lambda (_m) (monk-brew "tools" '("jq") :classes nil))
+                                     :passes 1))
+                 (groups (monk-run-pending-updates run)))
+            ;; the agent keeps what its report saw; p and U read that
+            (setq monk-agent--updates (cons (current-time) groups))
+            (cl-letf (((symbol-function 'monk-cli-print-line) (lambda (text) (push (substring-no-properties text) printed)))
+                      ((symbol-function 'monk-cli-run-on-terminal) (lambda (command) (push command ran) 0))
+                      ((symbol-function 'monk-agent--full-converge-1) (lambda (&rest _) (cl-incf converges))))
+              (monk-agent--key-updates)
+              (monk-agent--key-upgrade))
+            (monk-testdrive--checks
+             (cons (= 2 (monk-run-pending-updates-count run))
+                   (format "count %d: %S" (monk-run-pending-updates-count run)
+                           (mapcar #'monk-update-group-entries groups)))
+             (cons (string-match-p "updates: 2" (monk-cli-summary-line run)) "summary line lacks updates: 2")
+             (cons (seq-some (lambda (l) (string-match-p "brew    2  ffmpeg 7.1 -> 7.1.1, node 23.1.0 -> 23.2.0" l)) printed)
+                   (format "p: %S" printed))
+             (cons (equal '("env HOMEBREW_NO_AUTO_UPDATE\\=1 brew upgrade ffmpeg node") ran)
+                   (format "U ran %S" ran))
+             (cons (= 1 converges) "no converge after the upgrade")
+             (cons (and (file-exists-p monk-agent-ledger-file)
+                        (string-match-p "\"event\":\"upgrade\"" (with-temp-buffer
+                                                                   (insert-file-contents monk-agent-ledger-file)
+                                                                   (buffer-string))))
+                   "no upgrade event in the ledger")
+             (cons (null monk-agent--updates) "the list was not cleared for the next converge"))))))))
 
 (defun monk-testdrive--section-guards ()
   "CELL and CEL guards, skip reasons, the Salt failure model, query."
@@ -2225,7 +2275,12 @@ Monk user option is at its default."
   "Run PARTS as `monk-testdrive--run' does, under default options."
   (monk-testdrive--with-defaults
     (let ((monk-log-level 'info)
-          (monk-ui-style (if (and (not noninteractive) (monk-ui-svg-p)) 'auto 'text)))
+          (monk-ui-style (if (and (not noninteractive) (monk-ui-svg-p)) 'auto 'text))
+          ;; the Emacs package check would run a child Emacs against
+          ;; the network after every full converge below; the drive
+          ;; reads no archives, and its one step on updates fakes the
+          ;; managers
+          (monk-updates-emacs nil))
       (monk-testdrive--run-parts parts))))
 
 (defun monk-testdrive--run-parts (parts)
