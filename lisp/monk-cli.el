@@ -457,6 +457,14 @@ not a verdict on anything."
 For keys the reader does not see, such as C-c, which the terminal
 turns into SIGINT before any process reads it.")
 
+(defconst monk-cli-keys-default-label "keys"
+  "What `monk-cli-keys-help' starts with when the caller named no label.")
+
+(defvar monk-cli--keys-label nil
+  "What `monk-cli-keys-help' starts with, or nil for the default.
+A caller names what the keys drive, \"autopilot keys\" say, so the
+items after it can stay short.")
+
 (defun monk-cli-stderr-device ()
   "Return the path of the terminal device this Emacs writes standard error to.
 Nil when standard error is not a terminal.  The name comes from the
@@ -504,8 +512,9 @@ take the agent down."
 
 (defun monk-cli-keys-help ()
   "Return one line that names every bound key, then `monk-cli--keys-note'.
-Keys are quoted the way Emacs quotes them in documentation: `g'."
-  (concat "keys: "
+The line starts with `monk-cli--keys-label'.  Keys are quoted the way
+Emacs quotes them in documentation: `g'."
+  (concat (or monk-cli--keys-label monk-cli-keys-default-label) ": "
           (mapconcat (lambda (b) (format "`%c' %s" (nth 0 b) (nth 2 b)))
                      monk-cli--keys-bindings "; ")
           "; `?' " (monk-cli-text monk-cli-keys-help-glyph "this list")
@@ -520,10 +529,11 @@ Keys are quoted the way Emacs quotes them in documentation: `g'."
 (defvar monk-cli--keys-failure nil
   "Why the last `monk-cli-keys-start' did not start a reader, or nil.")
 
-(defun monk-cli-keys-start (bindings &optional note)
+(defun monk-cli-keys-start (bindings &optional note label)
   "Read single keys from the terminal and act on them per BINDINGS.
 BINDINGS is a list of (CHAR FUNCTION DESCRIPTION); NOTE is text the
-help line ends with.  Return the reader process, or nil off a
+help line ends with; LABEL is what it starts with, see
+`monk-cli-keys-help'.  Return the reader process, or nil off a
 terminal or when the device cannot be read; the reason is then in
 `monk-cli--keys-failure'.  Safe to call again: the old reader is
 stopped first."
@@ -544,6 +554,7 @@ stopped first."
       (setq monk-cli--keys-device device
             monk-cli--keys-bindings bindings
             monk-cli--keys-note note
+            monk-cli--keys-label label
             monk-cli--keys-process
             (make-process :name "monk-keys"
                           :command (list "sh" "-c" (format "exec cat <%s" (shell-quote-argument device)))
@@ -562,7 +573,8 @@ stopped first."
     (monk-cli--keys-stty monk-cli--keys-device "sane")
     (setq monk-cli--keys-device nil))
   (setq monk-cli--keys-bindings nil
-        monk-cli--keys-note nil)
+        monk-cli--keys-note nil
+        monk-cli--keys-label nil)
   (remove-hook 'kill-emacs-hook #'monk-cli-keys-stop))
 
 ;;;; A command with the terminal
@@ -582,7 +594,8 @@ keyboard, having asked for it.  Return nil, and run nothing, when
 standard error is not a terminal."
   (let ((device (monk-cli-stderr-device))
         (bindings monk-cli--keys-bindings)
-        (note monk-cli--keys-note))
+        (note monk-cli--keys-note)
+        (label monk-cli--keys-label))
     (when device
       (monk-cli-keys-stop)
       (monk-cli--erase-status)
@@ -594,7 +607,7 @@ standard error is not a terminal."
                         (format "( %s ) <%s >%s 2>&1" command
                                 (shell-quote-argument device) (shell-quote-argument device)))
         (when bindings
-          (monk-cli-keys-start bindings note))))))
+          (monk-cli-keys-start bindings note label))))))
 
 ;;;; Enable
 

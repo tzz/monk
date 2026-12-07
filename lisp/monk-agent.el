@@ -589,24 +589,29 @@ says so.  C-c interrupts a run at once, as before."
            (if (monk-agent--run-in-progress-p) "stopping after this run; `C-c' interrupts it now" "stopping")))
   (monk-agent-stop))
 
+(defconst monk-agent-keys-label "autopilot keys"
+  "What the agent's key help line starts with.
+It names the autopilot once, so the stop items after it can say
+\"after\" and \"now\" and no more.")
+
 (defun monk-agent-key-bindings ()
   "Return the (CHAR FUNCTION DESCRIPTION) list the agent reads on a terminal.
 On a UTF-8 terminal a description is a glyph, see `monk-cli-text'."
-  (list (list ?g #'monk-agent--key-converge (monk-cli-text "🔄 now" "converge now"))
+  (list (list ?g #'monk-agent--key-converge (monk-cli-text "🔄" "converge now"))
         (list ?p #'monk-agent--key-updates (monk-cli-text "pending 📦" "pending updates"))
         (list ?U #'monk-agent--key-upgrade "upgrade")
-        (list ?q #'monk-agent--key-stop (monk-cli-text "🏁" "stop after this run"))))
+        (list ?q #'monk-agent--key-stop (monk-cli-text "🛑 after" "stop after this run"))))
 
 (defun monk-agent-keys-note ()
   "What the key help says about C-c, which is SIGINT, not a key the reader sees."
-  (monk-cli-text "`C-c' 🛑 autopilot now" "`C-c' interrupts the autopilot now"))
+  (monk-cli-text "`C-c' 🛑 now" "`C-c' interrupts now"))
 
 (defun monk-agent--keys-start ()
   "Start reading keys when `monk-agent-terminal-keys' and a terminal allow it.
 Return the reader process or nil."
   (and monk-agent-terminal-keys
        monk-cli--tty
-       (monk-cli-keys-start (monk-agent-key-bindings) (monk-agent-keys-note))))
+       (monk-cli-keys-start (monk-agent-key-bindings) (monk-agent-keys-note) monk-agent-keys-label)))
 
 ;;;###autoload
 (defun monk-agent-poke (&optional pid)
