@@ -547,6 +547,9 @@ whatever the upgrades changed."
                                nil))))
         (when command
           (monk-cli-print-line (format "%s %s %s: %s" bold host label (string-join names " ")))
+          (let ((note (monk-updates-command-note command)))
+            (when note
+              (monk-cli-print-line (format "%s %s %s: %s" bold host label note))))
           (let ((exit (monk-cli-run-on-terminal command)))
             (monk-agent--append-event (monk-event-upgrade host label names exit))
             (monk-cli-print-line

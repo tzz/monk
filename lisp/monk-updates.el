@@ -65,6 +65,23 @@ commits it is behind its upstream."
   :type 'string
   :group 'monk)
 
+(defcustom monk-updates-emacsclient-program "emacsclient"
+  "The emacsclient that reaches the user's Emacs session on a machine.
+An upgrade of Emacs packages runs in that session when one answers,
+because that is where the review of incoming code lives:
+`package-review' with `package-review-policy', whatever advises it,
+and `use-package-vc' for packages from version control.  A child Emacs
+in batch has none of that, so without a session it upgrades only the
+packages the review policy does not cover."
+  :type 'string
+  :group 'monk)
+
+(defcustom monk-updates-emacsclient-arguments nil
+  "Arguments before `--eval' when `monk-updates-emacsclient-program' runs.
+For a server under another name: (\"--socket-name\" \"NAME\")."
+  :type '(repeat string)
+  :group 'monk)
+
 (defcustom monk-updates-emacs-setup-file nil
   "A file the child Emacs loads before it reads the package state, or nil.
 The child runs in batch with no init file, so it knows only the
@@ -227,15 +244,39 @@ the manager's environment goes through env."
 
 ;;;; Source: Emacs packages
 
+(defconst monk-updates-emacs-review-message
+  "monk-updates: %d package(s) need review and no Emacs session answers: %s.  Start a server in Emacs (M-x server-start) and press U again, or upgrade them there."
+  "What the batch child says about packages it left for a review it cannot hold.")
+
+(defconst monk-updates-emacs-vc-review-message
+  "monk-updates: VC package(s) need review, which takes `use-package-vc-upgrade' in this session: %s"
+  "What the session says about VC packages it left alone.
+`package-vc-upgrade' pulls without a review; the review step for VC
+packages is use-package-vc's, so without that command a package the
+policy covers is not pulled.")
+
 (defun monk-updates-emacs-form (operation &optional names vc-names)
-  "Return the form, as a string, a child Emacs evaluates for OPERATION.
+  "Return the form, as a string, an Emacs evaluates for OPERATION.
 `pending' prints the updates found on one `monk-updates-emacs-marker'
-line: a list of (LABEL NAME DETAIL).  `upgrade' upgrades NAMES from
-the archives and VC-NAMES from their repositories, both lists of
-symbols, then prints the marker with `done'.  Both load
-`monk-updates-emacs-setup-file' first and refresh the archive contents."
+line: a list of (LABEL NAME DETAIL).  `upgrade' and `session-upgrade'
+upgrade NAMES from the archives and VC-NAMES from their repositories,
+both lists of symbols.
+
+`upgrade' is for a child Emacs in batch: it loads
+`monk-updates-emacs-setup-file', and it leaves alone every package
+`package-review-policy' covers, since `package-review' needs a person
+in front of a frame, and prints which.  `session-upgrade' is for the
+user's own session through emacsclient, with that session's own
+archives and reviewers: `package-upgrade' reviews as the policy says,
+and a VC package goes through `use-package-vc-upgrade' when that is
+defined, else is pulled only when the policy does not cover it."
   (let ((setup (and monk-updates-emacs-setup-file
-                    `((load ,monk-updates-emacs-setup-file nil t)))))
+                    `((load ,monk-updates-emacs-setup-file nil t))))
+        (reviewed '(lambda (desc)
+                     (and desc
+                          (boundp 'package-review-policy) package-review-policy
+                          (fboundp 'package-matches-selector-p)
+                          (package-matches-selector-p package-review-policy desc)))))
     (prin1-to-string
      (pcase operation
        ('pending
@@ -279,19 +320,52 @@ symbols, then prints the marker with `done'.  Both load
            ,@setup
            (package-initialize)
            (package-refresh-contents)
-           (dolist (name ',names)
-             (package-upgrade name))
-           (dolist (name ',vc-names)
-             (let ((desc (cadr (assq name package-alist))))
-               (when desc (package-vc-upgrade desc))))
-           ;; `package-vc-upgrade' pulls through `vc-pull', which is
-           ;; asynchronous, and rebuilds the package when the pull
-           ;; ends; a batch Emacs must not exit under it
-           (let ((deadline (+ (float-time) 600)))
-             (while (and (seq-some #'process-live-p (process-list))
-                         (< (float-time) deadline))
-               (accept-process-output nil 0.2)))
-           (princ (format "\n%s done\n" ,monk-updates-emacs-marker))))
+           (let ((reviewed ,reviewed) (held nil))
+             (dolist (name ',names)
+               (if (funcall reviewed (cadr (assq name package-archive-contents)))
+                   (push name held)
+                 (package-upgrade name)))
+             (dolist (name ',vc-names)
+               (let ((desc (cadr (assq name package-alist))))
+                 (cond ((null desc))
+                       ((funcall reviewed desc) (push name held))
+                       (t (package-vc-upgrade desc)))))
+             ;; `package-vc-upgrade' pulls through `vc-pull', which is
+             ;; asynchronous, and rebuilds the package when the pull
+             ;; ends; a batch Emacs must not exit under it
+             (let ((deadline (+ (float-time) 600)))
+               (while (and (seq-some #'process-live-p (process-list))
+                           (< (float-time) deadline))
+                 (accept-process-output nil 0.2)))
+             (when held
+               (message ,monk-updates-emacs-review-message (length held)
+                        (mapconcat #'symbol-name (nreverse held) " ")))
+             (princ (format "\n%s done\n" ,monk-updates-emacs-marker)))))
+       ('session-upgrade
+        `(progn
+           (require 'package)
+           (package-refresh-contents)
+           (let ((reviewed ,reviewed) (held nil) (failed nil))
+             (dolist (name ',names)
+               (condition-case err
+                   (package-upgrade name)
+                 (error (push (format "%s: %s" name (error-message-string err)) failed))))
+             (dolist (name ',vc-names)
+               (let ((desc (cadr (assq name package-alist))))
+                 (condition-case err
+                     (cond ((null desc))
+                           ((fboundp 'use-package-vc-upgrade) (use-package-vc-upgrade name))
+                           ((funcall reviewed desc) (push name held))
+                           (t (package-vc-upgrade desc)))
+                   (error (push (format "%s: %s" name (error-message-string err)) failed)))))
+             (setq held (nreverse held))
+             (when held
+               (message ,monk-updates-emacs-vc-review-message
+                        (mapconcat #'symbol-name held " ")))
+             (when failed
+               (error "monk-updates: %s" (string-join (nreverse failed) "; ")))
+             (format "%s done%s" ,monk-updates-emacs-marker
+                     (if held (format "; left for review: %s" (mapconcat #'symbol-name held " ")) "")))))
        (_ (signal 'monk-argument-error (list "monk-updates-emacs-form: unknown operation" operation)))))))
 
 (defun monk-updates-emacs-read (output)
@@ -304,6 +378,31 @@ symbols, then prints the marker with `done'.  Both load
 NAMES and VC-NAMES are as in `monk-updates-emacs-form'."
   (monk-updates-shell-command monk-updates-emacs-program
                               (list "--batch" "--eval" (monk-updates-emacs-form operation names vc-names))))
+
+(defun monk-updates-command-note (command)
+  "Return what the user must know before shell COMMAND runs, or nil.
+An upgrade through emacsclient asks its questions in the Emacs frame."
+  (and (string-match-p (regexp-quote (file-name-nondirectory monk-updates-emacsclient-program)) command)
+       "runs in the Emacs session; a review prompt appears there, not here"))
+
+(defun monk-updates-emacs-session-p (m)
+  "Return non-nil when an Emacs session on M answers emacsclient."
+  (monk-exec-ok-p (apply #'monk-exec m monk-updates-emacsclient-program
+                         (append monk-updates-emacsclient-arguments
+                                 (list "--eval" "t" :timeout monk-tramp-probe-timeout)))))
+
+(defun monk-updates-emacs-upgrade-command (m names vc-names)
+  "Return the shell command that upgrades NAMES and VC-NAMES on M.
+Through emacsclient into the session when one answers on M, so the
+review of incoming code happens where it is set up; else through a
+child Emacs in batch, which leaves the reviewed packages alone.  The
+session's prompts appear in its own frame, not on the terminal the
+command runs on."
+  (if (monk-updates-emacs-session-p m)
+      (monk-updates-shell-command monk-updates-emacsclient-program
+                                  (append monk-updates-emacsclient-arguments
+                                          (list "--eval" (monk-updates-emacs-form 'session-upgrade names vc-names))))
+    (monk-updates-emacs-command 'upgrade names vc-names)))
 
 (defun monk-updates-from-emacs (m _run _nodes)
   "Return the pending Emacs package updates on M, as up to two groups.
@@ -337,14 +436,14 @@ Nothing when `monk-updates-emacs' is off or M has no
                            (monk-update-group-create
                             :machine m :label monk-updates-emacs-archive-label
                             :entries (mapcar (lambda (e) (cons (car e) (cadr e))) archive)
-                            :upgrader (lambda (_machine names)
-                                        (monk-updates-emacs-command 'upgrade (mapcar #'intern names) nil))))
+                            :upgrader (lambda (machine names)
+                                        (monk-updates-emacs-upgrade-command machine (mapcar #'intern names) nil))))
                       (and vc
                            (monk-update-group-create
                             :machine m :label monk-updates-emacs-vc-label
                             :entries (mapcar (lambda (e) (cons (car e) (cadr e))) vc)
-                            :upgrader (lambda (_machine names)
-                                        (monk-updates-emacs-command 'upgrade nil (mapcar #'intern names)))))))))))))
+                            :upgrader (lambda (machine names)
+                                        (monk-updates-emacs-upgrade-command machine nil (mapcar #'intern names)))))))))))))
 
 ;;;; Upgrading on a terminal
 
