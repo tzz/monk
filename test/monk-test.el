@@ -8789,13 +8789,13 @@ reader starts and nothing is left behind."
       (monk-cli--keys-filter nil "gxq")
       (should (equal '(g q) (reverse hits)))
       (should-not printed)
+      ;; ? says "help" on every terminal, glyphs or not
       (let ((monk-cli--utf8 nil))
         (monk-cli--keys-filter nil "?")
-        (should (equal "keys: `g' converge now; `q' stop; `e' explode; `?' this list" (car printed))))
-      ;; a UTF-8 terminal gets the glyph for ?
+        (should (equal "keys: `g' converge now; `q' stop; `e' explode; `?' help" (car printed))))
       (let ((monk-cli--utf8 t))
         (monk-cli--keys-filter nil "h")
-        (should (string-suffix-p (concat "; `?' " monk-cli-keys-help-glyph) (car printed))))
+        (should (equal "keys: `g' converge now; `q' stop; `e' explode; `?' help" (car printed))))
       (should (= 2 (length printed)))
       ;; a caller's label replaces the default "keys"
       (let ((monk-cli--keys-label "demo keys"))
@@ -8918,13 +8918,13 @@ the loop, and no reader is started off a terminal or when the option is off."
              (monk-cli--keys-bindings (monk-agent-key-bindings))
              (monk-cli--keys-note (monk-agent-keys-note))
              (monk-cli--keys-label monk-agent-keys-label))
-        (should (equal "autopilot keys: `g' converge now; `p' pending updates; `U' upgrade; `q' stop after this run; `?' this list; `C-c' interrupts now"
+        (should (equal "autopilot keys: `g' converge now; `p' pending updates; `U' upgrade; `q' stop after this run; `?' help; `C-c' interrupts now"
                        (monk-cli-keys-help))))
       (let* ((monk-cli--utf8 t)
              (monk-cli--keys-bindings (monk-agent-key-bindings))
              (monk-cli--keys-note (monk-agent-keys-note))
              (monk-cli--keys-label monk-agent-keys-label))
-        (should (equal "autopilot keys: `g' 🔄; `p' pending 📦; `U' upgrade; `q' 🛑 after; `?' 📋; `C-c' 🛑 now"
+        (should (equal "autopilot keys: `g' 🔄; `p' pending 📦; `U' upgrade; `q' 🛑 after; `?' help; `C-c' 🛑 now"
                        (monk-cli-keys-help))))
       ;; the start hands the label to the reader with the bindings and the note
       (let ((started nil) (monk-cli--tty t))
@@ -9337,8 +9337,7 @@ take a command this way."
       (should (string-match-p "^hello-from-tty$" output))
       (should (string-match-p "^got:typed-line$" output))
       (should (string-match-p "^exit 0; reader after: t$" output))
-      ;; the pty's locale decides between the word and the glyph for ?
-      (should (string-match-p "^demo keys: `x' x; `\\?' \\(this list\\|📋\\); note-x$" output)))))
+      (should (string-match-p "^demo keys: `x' x; `\\?' help; note-x$" output)))))
 
 (ert-deftest monk-test-agent-keys-p-and-U ()
   "p prints the last snapshot; U queues during a run, else upgrades each group
