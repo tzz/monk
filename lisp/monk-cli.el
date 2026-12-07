@@ -503,8 +503,8 @@ take the agent down."
        ((memq char '(?? ?h))
         (monk-cli-print-line (monk-cli-keys-help)))))))
 
-(defconst monk-cli-keys-help-glyph "📋"
-  "What the key help says for `?' on a UTF-8 terminal; else \"this list\".")
+(defconst monk-cli-keys-help-text "help"
+  "What the key help says for `?' on any terminal.")
 
 (defun monk-cli-text (utf8 ascii)
   "Return UTF8 on a UTF-8 terminal, else ASCII."
@@ -517,7 +517,7 @@ Emacs quotes them in documentation: `g'."
   (concat (or monk-cli--keys-label monk-cli-keys-default-label) ": "
           (mapconcat (lambda (b) (format "`%c' %s" (nth 0 b) (nth 2 b)))
                      monk-cli--keys-bindings "; ")
-          "; `?' " (monk-cli-text monk-cli-keys-help-glyph "this list")
+          "; `?' " monk-cli-keys-help-text
           (if monk-cli--keys-note (concat "; " monk-cli--keys-note) "")))
 
 (defun monk-cli--keys-stty (device mode)
