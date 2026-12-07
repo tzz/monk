@@ -9129,8 +9129,10 @@ command names its packages in the child form."
     (let* ((m (monk-test-machine))
            (monk-log-level nil)
            (program (concat dir "fake-emacs"))
+           (client (concat dir "fake-emacsclient"))
            (monk-updates-emacs t)
            (monk-updates-emacs-program program)
+           (monk-updates-emacsclient-program client)
            (monk-updates-emacs-setup-file (concat dir "setup.el"))
            (monk-updates-exclude '("\\`skipme\\'")))
       (with-temp-file monk-updates-emacs-setup-file (insert ";; the archives would go here\n"))
@@ -9138,6 +9140,9 @@ command names its packages in the child form."
         (insert "#!/bin/sh\necho 'Loading package...' >&2\n"
                 "printf '\\nMONK-UPDATES ((\"emacs\" \"magit\" \"4.1 -> 4.2\") (\"emacs\" \"skipme\" \"1 -> 2\") (\"emacs vc\" \"upiv\" \"3 commits behind\"))\\n'\n"))
       (set-file-modes program #o755)
+      ;; no session answers: the upgrade goes to a child in batch
+      (with-temp-file client (insert "#!/bin/sh\nexit 1\n"))
+      (set-file-modes client #o755)
       (let ((groups (monk-updates-from-emacs m nil nil)))
         (should (equal '("emacs" "emacs vc") (mapcar #'monk-update-group-label groups)))
         (should (equal '(("magit" . "4.1 -> 4.2")) (monk-update-group-entries (car groups))))
@@ -9146,13 +9151,36 @@ command names its packages in the child form."
               (vc (monk-updates-upgrade-command (cadr groups))))
           (should (string-prefix-p (concat (shell-quote-argument program) " --batch --eval ") archive))
           (should (equal archive (monk-updates-emacs-command 'upgrade '(magit) nil)))
-          (should (equal vc (monk-updates-emacs-command 'upgrade nil '(upiv)))))
+          (should (equal vc (monk-updates-emacs-command 'upgrade nil '(upiv))))
+          (should-not (monk-updates-command-note archive)))
+        ;; a session answers: the upgrade goes through emacsclient, with
+        ;; the session form, and the user is told where the prompts are
+        (with-temp-file client (insert "#!/bin/sh\nexit 0\n"))
+        (let ((archive (monk-updates-upgrade-command (car groups)))
+              (vc (monk-updates-upgrade-command (cadr groups))))
+          (should (string-prefix-p (concat (shell-quote-argument client) " --eval ") archive))
+          (should (equal archive (monk-updates-shell-command
+                                  client (list "--eval" (monk-updates-emacs-form 'session-upgrade '(magit) nil)))))
+          (should (equal vc (monk-updates-shell-command
+                             client (list "--eval" (monk-updates-emacs-form 'session-upgrade nil '(upiv))))))
+          (should (string-match-p "Emacs session" (monk-updates-command-note archive))))
+        (let ((monk-updates-emacsclient-arguments '("--socket-name" "work")))
+          (should (string-prefix-p (concat (shell-quote-argument client) " --socket-name work --eval ")
+                                   (monk-updates-upgrade-command (car groups)))))
         (let ((archive-form (monk-updates-emacs-form 'upgrade '(magit) nil))
-              (vc-form (monk-updates-emacs-form 'upgrade nil '(upiv))))
-          (should (string-match-p "(dolist (name '(magit)) (package-upgrade name))" archive-form))
+              (vc-form (monk-updates-emacs-form 'upgrade nil '(upiv)))
+              (session-form (monk-updates-emacs-form 'session-upgrade '(magit) '(upiv))))
+          ;; the batch child leaves a package the review policy covers alone
+          (should (string-match-p "(dolist (name '(magit)) (if (funcall reviewed (cadr (assq name package-archive-contents))) (push name held) (package-upgrade name)))" archive-form))
           (should (string-match-p (regexp-quote (format "(load %S nil t)" monk-updates-emacs-setup-file))
                                   archive-form))
-          (should (string-match-p "(dolist (name '(upiv)) (let ((desc (cadr (assq name package-alist)))) (when desc (package-vc-upgrade desc))))" vc-form))
+          (should (string-match-p "(dolist (name '(upiv)) (let ((desc (cadr (assq name package-alist)))) (cond ((null desc)) ((funcall reviewed desc) (push name held)) (t (package-vc-upgrade desc)))))" vc-form))
+          (should (string-match-p "package-review-policy" archive-form))
+          ;; the session reviews through its own package-upgrade and use-package-vc
+          (should (string-match-p "(package-upgrade name)" session-form))
+          (should (string-match-p "((fboundp 'use-package-vc-upgrade) (use-package-vc-upgrade name))" session-form))
+          (should-not (string-match-p "setup.el" session-form))
+          (should-not (string-match-p "package-initialize" session-form))
           (should (string-match-p "package--upgradeable-packages" (monk-updates-emacs-form 'pending)))))
       ;; a child that fails is logged, not an error, and gives no group
       (with-temp-file program (insert "#!/bin/sh\necho 'Cannot open load file' >&2\nexit 255\n"))
@@ -9184,6 +9212,8 @@ upstream gives two groups; the upgrade command then upgrades both."
            (emacs (expand-file-name invocation-name invocation-directory))
            (monk-updates-emacs t)
            (monk-updates-emacs-program emacs)
+           ;; no session: the child in batch does the upgrades
+           (monk-updates-emacsclient-program (concat dir "no-emacsclient"))
            (monk-updates-emacs-setup-file setup)
            (process-environment (append '("GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t"
                                           "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t")
@@ -9220,7 +9250,25 @@ upstream gives two groups; the upgrade command then upgrades both."
         (should (equal '("emacs" "emacs vc") (mapcar #'monk-update-group-label groups)))
         (should (equal '(("foo" . "1.0 -> 1.1")) (monk-update-group-entries (car groups))))
         (should (equal '(("bar" . "1 commit behind")) (monk-update-group-entries (cadr groups))))
-        ;; the upgrade commands, run without a terminal, do the upgrades
+        ;; with a review policy on and no session to review in, the child
+        ;; in batch leaves both alone and says so (Emacs 31 and later)
+        (require 'package)
+        (when (fboundp 'package-matches-selector-p)
+          (with-temp-file setup
+            (insert (format "(setq package-user-dir %S package-archives '((\"local\" . %S)) package-check-signature nil package-review-policy t)\n"
+                            elpa archive)))
+          (dolist (group groups)
+            (with-temp-buffer
+              (should (= 0 (call-process "sh" nil t nil "-c" (monk-updates-upgrade-command group))))
+              (should (string-match-p "1 package(s) need review and no Emacs session answers: \\(foo\\|bar\\)" (buffer-string)))))
+          (should (file-directory-p (concat elpa "foo-1.0")))
+          (should-not (file-directory-p (concat elpa "foo-1.1")))
+          (should (equal "one" (let ((default-directory (concat elpa "bar")))
+                                 (string-trim (shell-command-to-string "git log -1 --format=%s")))))
+          (with-temp-file setup
+            (insert (format "(setq package-user-dir %S package-archives '((\"local\" . %S)) package-check-signature nil)\n"
+                            elpa archive))))
+        ;; without a policy, the upgrade commands, run without a terminal, do the upgrades
         (dolist (group groups)
           (should (= 0 (call-process "sh" nil nil nil "-c" (monk-updates-upgrade-command group)))))
         (should (file-directory-p (concat elpa "foo-1.1")))
