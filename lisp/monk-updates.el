@@ -354,7 +354,9 @@ defined, else is pulled only when the policy does not cover it."
                (let ((desc (cadr (assq name package-alist))))
                  (condition-case err
                      (cond ((null desc))
-                           ((fboundp 'use-package-vc-upgrade) (use-package-vc-upgrade name))
+                           ((fboundp 'use-package-vc-upgrade)
+                            (when (eq (use-package-vc-upgrade name) 'failed)
+                              (push (format "%s: use-package-vc-upgrade failed" name) failed)))
                            ((funcall reviewed desc) (push name held))
                            (t (package-vc-upgrade desc)))
                    (error (push (format "%s: %s" name (error-message-string err)) failed)))))

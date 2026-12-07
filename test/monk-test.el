@@ -9178,7 +9178,7 @@ command names its packages in the child form."
           (should (string-match-p "package-review-policy" archive-form))
           ;; the session reviews through its own package-upgrade and use-package-vc
           (should (string-match-p "(package-upgrade name)" session-form))
-          (should (string-match-p "((fboundp 'use-package-vc-upgrade) (use-package-vc-upgrade name))" session-form))
+          (should (string-match-p "((fboundp 'use-package-vc-upgrade) (when (eq (use-package-vc-upgrade name) 'failed)" session-form))
           (should-not (string-match-p "setup.el" session-form))
           (should-not (string-match-p "package-initialize" session-form))
           (should (string-match-p "package--upgradeable-packages" (monk-updates-emacs-form 'pending)))))
