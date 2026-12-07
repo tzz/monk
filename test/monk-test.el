@@ -8797,6 +8797,11 @@ reader starts and nothing is left behind."
         (monk-cli--keys-filter nil "h")
         (should (string-suffix-p (concat "; `?' " monk-cli-keys-help-glyph) (car printed))))
       (should (= 2 (length printed)))
+      ;; a caller's label replaces the default "keys"
+      (let ((monk-cli--keys-label "demo keys"))
+        (monk-cli--keys-filter nil "?")
+        (should (string-prefix-p "demo keys: `g' " (car printed))))
+      (should (= 3 (length printed)))
       (monk-cli--keys-filter nil "e")
       (should (string-match-p "\\`key `e': boom" (car printed)))
       ;; two keys in one chunk, as a fast typist or a paste delivers them
@@ -8907,18 +8912,26 @@ the loop, and no reader is started off a terminal or when the option is off."
       (funcall (nth 1 (assq ?q (monk-agent-key-bindings))))
       (should-not monk-agent--running)
       (should (string-match-p "`q': stopping\\'" (car printed)))
-      ;; the help line ends with the C-c note the agent passes along;
-      ;; words off UTF-8, glyphs on it
+      ;; the help line starts with the agent's label and ends with the
+      ;; C-c note it passes along; words off UTF-8, glyphs on it
       (let* ((monk-cli--utf8 nil)
              (monk-cli--keys-bindings (monk-agent-key-bindings))
-             (monk-cli--keys-note (monk-agent-keys-note)))
-        (should (equal "keys: `g' converge now; `p' pending updates; `U' upgrade; `q' stop after this run; `?' this list; `C-c' interrupts the autopilot now"
+             (monk-cli--keys-note (monk-agent-keys-note))
+             (monk-cli--keys-label monk-agent-keys-label))
+        (should (equal "autopilot keys: `g' converge now; `p' pending updates; `U' upgrade; `q' stop after this run; `?' this list; `C-c' interrupts now"
                        (monk-cli-keys-help))))
       (let* ((monk-cli--utf8 t)
              (monk-cli--keys-bindings (monk-agent-key-bindings))
-             (monk-cli--keys-note (monk-agent-keys-note)))
-        (should (equal "keys: `g' 🔄 now; `p' pending 📦; `U' upgrade; `q' 🏁; `?' 📋; `C-c' 🛑 autopilot now"
+             (monk-cli--keys-note (monk-agent-keys-note))
+             (monk-cli--keys-label monk-agent-keys-label))
+        (should (equal "autopilot keys: `g' 🔄; `p' pending 📦; `U' upgrade; `q' 🛑 after; `?' 📋; `C-c' 🛑 now"
                        (monk-cli-keys-help))))
+      ;; the start hands the label to the reader with the bindings and the note
+      (let ((started nil) (monk-cli--tty t))
+        (cl-letf (((symbol-function 'monk-cli-keys-start)
+                   (lambda (&rest args) (setq started args) 'reader)))
+          (should (eq 'reader (monk-agent--keys-start)))
+          (should (equal (list (monk-agent-keys-note) monk-agent-keys-label) (cdr started)))))
       ;; no terminal, or keys off: nothing starts
       (cl-letf (((symbol-function 'monk-cli-keys-start) (lambda (&rest _) (error "must not start"))))
         (should-not (monk-agent--keys-start))
@@ -9292,8 +9305,9 @@ upstream gives two groups; the upgrade command then upgrades both."
 
 (ert-deftest monk-test-cli-run-on-terminal-gives-the-command-the-terminal ()
   "Under a pty, the command's output reaches the terminal, its read takes
-what is typed, and the key reader is back after it.  Linux `script'
-feeds the pty from stdin; the macOS one does not take a command this way."
+what is typed, and the key reader is back after it with its note and
+label.  Linux `script' feeds the pty from stdin; the macOS one does not
+take a command this way."
   (skip-unless (and (eq system-type 'gnu/linux) (executable-find "script")))
   (monk-test-with-tmpdir dir
     (let* ((check (concat dir "check.el"))
@@ -9303,11 +9317,12 @@ feeds the pty from stdin; the macOS one does not take a command this way."
       (with-temp-file check
         (insert ";; -*- lexical-binding: t; -*-\n"
                 "(require 'monk-cli)\n(monk-cli-enable)\n"
-                "(let ((reader (monk-cli-keys-start (list (list ?x #'ignore \"x\")))))\n"
+                "(let ((reader (monk-cli-keys-start (list (list ?x #'ignore \"x\")) \"note-x\" \"demo keys\")))\n"
                 "  (monk-cli-print-line (format \"reader before: %s\" (and reader t)))\n"
                 "  (let ((exit (monk-cli-run-on-terminal \"echo hello-from-tty; read -r line; echo got:$line\")))\n"
                 "    (monk-cli-print-line (format \"exit %s; reader after: %s\" exit\n"
-                "                                 (and (process-live-p monk-cli--keys-process) t))))\n"
+                "                                 (and (process-live-p monk-cli--keys-process) t)))\n"
+                "    (monk-cli-print-line (monk-cli-keys-help)))\n"
                 "  (monk-cli-keys-stop))\n"))
       (with-temp-buffer
         (let ((default-directory dir))
@@ -9321,7 +9336,9 @@ feeds the pty from stdin; the macOS one does not take a command this way."
       (should (string-match-p "^reader before: t$" output))
       (should (string-match-p "^hello-from-tty$" output))
       (should (string-match-p "^got:typed-line$" output))
-      (should (string-match-p "^exit 0; reader after: t$" output)))))
+      (should (string-match-p "^exit 0; reader after: t$" output))
+      ;; the pty's locale decides between the word and the glyph for ?
+      (should (string-match-p "^demo keys: `x' x; `\\?' \\(this list\\|📋\\); note-x$" output)))))
 
 (ert-deftest monk-test-agent-keys-p-and-U ()
   "p prints the last snapshot; U queues during a run, else upgrades each group
