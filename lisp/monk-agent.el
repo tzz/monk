@@ -590,21 +590,23 @@ says so.  C-c interrupts a run at once, as before."
   (monk-agent-stop))
 
 (defun monk-agent-key-bindings ()
-  "Return the (CHAR FUNCTION DESCRIPTION) list the agent reads on a terminal."
-  (list (list ?g #'monk-agent--key-converge "converge now")
-        (list ?p #'monk-agent--key-updates "pending updates")
-        (list ?U #'monk-agent--key-upgrade "upgrade them here")
-        (list ?q #'monk-agent--key-stop "stop after this run")))
+  "Return the (CHAR FUNCTION DESCRIPTION) list the agent reads on a terminal.
+On a UTF-8 terminal a description is a glyph, see `monk-cli-text'."
+  (list (list ?g #'monk-agent--key-converge (monk-cli-text "🔄 now" "converge now"))
+        (list ?p #'monk-agent--key-updates (monk-cli-text "pending 📦" "pending updates"))
+        (list ?U #'monk-agent--key-upgrade "upgrade")
+        (list ?q #'monk-agent--key-stop (monk-cli-text "🏁" "stop after this run"))))
 
-(defconst monk-agent-keys-note "`C-c' interrupts the autopilot at once"
-  "What the key help says about C-c, which is SIGINT, not a key the reader sees.")
+(defun monk-agent-keys-note ()
+  "What the key help says about C-c, which is SIGINT, not a key the reader sees."
+  (monk-cli-text "`C-c' 🛑 autopilot now" "`C-c' interrupts the autopilot now"))
 
 (defun monk-agent--keys-start ()
   "Start reading keys when `monk-agent-terminal-keys' and a terminal allow it.
 Return the reader process or nil."
   (and monk-agent-terminal-keys
        monk-cli--tty
-       (monk-cli-keys-start (monk-agent-key-bindings) monk-agent-keys-note)))
+       (monk-cli-keys-start (monk-agent-key-bindings) (monk-agent-keys-note))))
 
 ;;;###autoload
 (defun monk-agent-poke (&optional pid)

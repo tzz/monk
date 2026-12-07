@@ -8789,9 +8789,13 @@ reader starts and nothing is left behind."
       (monk-cli--keys-filter nil "gxq")
       (should (equal '(g q) (reverse hits)))
       (should-not printed)
-      (monk-cli--keys-filter nil "?")
-      (should (equal "keys: `g' converge now  `q' stop  `e' explode  `?' this list" (car printed)))
-      (monk-cli--keys-filter nil "h")
+      (let ((monk-cli--utf8 nil))
+        (monk-cli--keys-filter nil "?")
+        (should (equal "keys: `g' converge now; `q' stop; `e' explode; `?' this list" (car printed))))
+      ;; a UTF-8 terminal gets the glyph for ?
+      (let ((monk-cli--utf8 t))
+        (monk-cli--keys-filter nil "h")
+        (should (string-suffix-p (concat "; `?' " monk-cli-keys-help-glyph) (car printed))))
       (should (= 2 (length printed)))
       (monk-cli--keys-filter nil "e")
       (should (string-match-p "\\`key `e': boom" (car printed)))
@@ -8903,10 +8907,18 @@ the loop, and no reader is started off a terminal or when the option is off."
       (funcall (nth 1 (assq ?q (monk-agent-key-bindings))))
       (should-not monk-agent--running)
       (should (string-match-p "`q': stopping\\'" (car printed)))
-      ;; the help line ends with the C-c note the agent passes along
-      (let ((monk-cli--keys-bindings (monk-agent-key-bindings))
-            (monk-cli--keys-note monk-agent-keys-note))
-        (should (string-suffix-p "`?' this list  `C-c' interrupts the autopilot at once" (monk-cli-keys-help))))
+      ;; the help line ends with the C-c note the agent passes along;
+      ;; words off UTF-8, glyphs on it
+      (let* ((monk-cli--utf8 nil)
+             (monk-cli--keys-bindings (monk-agent-key-bindings))
+             (monk-cli--keys-note (monk-agent-keys-note)))
+        (should (equal "keys: `g' converge now; `p' pending updates; `U' upgrade; `q' stop after this run; `?' this list; `C-c' interrupts the autopilot now"
+                       (monk-cli-keys-help))))
+      (let* ((monk-cli--utf8 t)
+             (monk-cli--keys-bindings (monk-agent-key-bindings))
+             (monk-cli--keys-note (monk-agent-keys-note)))
+        (should (equal "keys: `g' 🔄 now; `p' pending 📦; `U' upgrade; `q' 🏁; `?' 📋; `C-c' 🛑 autopilot now"
+                       (monk-cli-keys-help))))
       ;; no terminal, or keys off: nothing starts
       (cl-letf (((symbol-function 'monk-cli-keys-start) (lambda (&rest _) (error "must not start"))))
         (should-not (monk-agent--keys-start))
