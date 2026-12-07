@@ -495,14 +495,21 @@ take the agent down."
        ((memq char '(?? ?h))
         (monk-cli-print-line (monk-cli-keys-help)))))))
 
+(defconst monk-cli-keys-help-glyph "📋"
+  "What the key help says for `?' on a UTF-8 terminal; else \"this list\".")
+
+(defun monk-cli-text (utf8 ascii)
+  "Return UTF8 on a UTF-8 terminal, else ASCII."
+  (if monk-cli--utf8 utf8 ascii))
+
 (defun monk-cli-keys-help ()
   "Return one line that names every bound key, then `monk-cli--keys-note'.
 Keys are quoted the way Emacs quotes them in documentation: `g'."
   (concat "keys: "
           (mapconcat (lambda (b) (format "`%c' %s" (nth 0 b) (nth 2 b)))
-                     monk-cli--keys-bindings "  ")
-          "  `?' this list"
-          (if monk-cli--keys-note (concat "  " monk-cli--keys-note) "")))
+                     monk-cli--keys-bindings "; ")
+          "; `?' " (monk-cli-text monk-cli-keys-help-glyph "this list")
+          (if monk-cli--keys-note (concat "; " monk-cli--keys-note) "")))
 
 (defun monk-cli--keys-stty (device mode)
   "Run `stty MODE' on terminal DEVICE; nil when stty is not there."
