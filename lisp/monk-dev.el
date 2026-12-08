@@ -118,6 +118,9 @@ A branch's own `branch.NAME.remote' wins, and a push goes where
 ;;   :pull       nil leaves the checkout alone on a converge; status and
 ;;               push still see it.  Default t.
 ;;   :push       nil keeps `P' off it.  Default t.
+;;
+;; Among a project's checkout lines, `:note TEXT' is a word about the
+;; project; `monk-dev-edit' (monk-dev-edit.el) shows and keeps it.
 
 (defun monk-dev--classes-p (classes machine)
   "Return non-nil when MACHINE has one of CLASSES, or CLASSES is t."
@@ -146,6 +149,28 @@ A branch's own `branch.NAME.remote' wins, and a push goes where
            :push (if (plist-member plist :push) (plist-get plist :push) t)))
     (_ (signal 'monk-policy-error (list (format "Project %s: bad checkout %S" name checkout))))))
 
+(defun monk-dev-project-parts (project)
+  "Return (NAME REMOTE NOTE CHECKOUTS) of PROJECT, or signal `monk-policy-error'.
+After NAME and REMOTE a project holds checkout lines, and may hold
+`:note TEXT', a word about the project that the editor shows and
+keeps; the pairs may come in any order."
+  (pcase project
+    (`(,name ,remote . ,rest)
+     (unless (and (stringp name) (not (string-empty-p name)) (stringp remote))
+       (signal 'monk-policy-error (list (format "Bad project entry %S: (NAME REMOTE CHECKOUT...)" project))))
+     (let ((note nil) (checkouts nil))
+       (while rest
+         (cond
+          ((eq (car rest) :note)
+           (unless (stringp (cadr rest))
+             (signal 'monk-policy-error (list (format "Project %s: :note must be a string" name))))
+           (setq note (cadr rest) rest (cddr rest)))
+          ((keywordp (car rest))
+           (signal 'monk-policy-error (list (format "Project %s: unknown key %S" name (car rest)))))
+          (t (push (pop rest) checkouts))))
+       (list name remote note (nreverse checkouts))))
+    (_ (signal 'monk-policy-error (list (format "Bad project entry %S: (NAME REMOTE CHECKOUT...)" project))))))
+
 (defun monk-dev-checkouts (projects machine)
   "Return the checkouts of PROJECTS that MACHINE has, as plists, in order.
 PROJECTS is a list of (NAME REMOTE CHECKOUT...); see the Projects
@@ -153,16 +178,98 @@ section.  A plist has :project, :remote, :classes, :path, :branch,
 :load-path, :after, :worktree-of, :pull and :push."
   (let ((out nil))
     (dolist (project projects)
-      (pcase project
-        (`(,name ,remote . ,checkouts)
-         (unless (and (stringp name) (stringp remote))
-           (signal 'monk-policy-error (list (format "Bad project entry %S: (NAME REMOTE CHECKOUT...)" project))))
-         (dolist (checkout checkouts)
-           (let ((plist (monk-dev--checkout-plist name remote checkout)))
-             (when (monk-dev--classes-p (plist-get plist :classes) machine)
-               (push plist out)))))
-        (_ (signal 'monk-policy-error (list (format "Bad project entry %S: (NAME REMOTE CHECKOUT...)" project))))))
+      (pcase-let ((`(,name ,remote ,_note ,checkouts) (monk-dev-project-parts project)))
+        (dolist (checkout checkouts)
+          (let ((plist (monk-dev--checkout-plist name remote checkout)))
+            (when (monk-dev--classes-p (plist-get plist :classes) machine)
+              (push plist out))))))
     (nreverse out)))
+
+(defun monk-dev-validate-projects (projects)
+  "Signal `monk-policy-error' when PROJECTS is not a well-formed project list.
+Return PROJECTS."
+  (dolist (project projects)
+    (pcase-let ((`(,name ,remote ,_note ,checkouts) (monk-dev-project-parts project)))
+      (dolist (checkout checkouts)
+        (monk-dev--checkout-plist name remote checkout))))
+  projects)
+
+;;;; The projects file
+;;
+;; A policy may keep its projects in a file of their own, one `setq'
+;; of the policy's variable, so an editor can write it back:
+;;
+;;   (setq my-projects
+;;         '(("efrit" "git@github.com:tzz/efrit.git"
+;;            :note "my branch while the PR is open"
+;;            (development "~/src/efrit" "tzz/pr" :load-path "lisp"))))
+;;
+;; The policy loads it with `load', so the agent's stale check sees an
+;; edit and loads it again.  `monk-dev-read-projects' reads it without
+;; evaluating anything; `monk-dev-write-projects' writes it.
+
+(defun monk-dev-read-projects (file variable)
+  "Return the projects in FILE, a `setq' of VARIABLE, validated.
+Nil when FILE is absent.  A file that is one bare list is read as the
+list.  Signal `monk-policy-error' on anything else."
+  (when (file-readable-p file)
+    (let ((forms (with-temp-buffer
+                   (insert-file-contents file)
+                   (goto-char (point-min))
+                   (let ((out nil))
+                     (condition-case nil
+                         (while t (push (read (current-buffer)) out))
+                       (end-of-file nil))
+                     (nreverse out)))))
+      (monk-dev-validate-projects
+       (pcase forms
+         (`((setq ,(pred (eq variable)) (quote ,projects))) projects)
+         (`((setq ,(pred (eq variable)) ,(and projects (pred listp)))) projects)
+         (`(,(and projects (pred listp) (guard (not (eq (car projects) 'setq))))) projects)
+         ('nil nil)
+         (_ (signal 'monk-policy-error
+                    (list (format "%s: expected one (setq %s '(...)), found %d form(s)"
+                                  (abbreviate-file-name file) variable (length forms))))))))))
+
+(defun monk-dev--print-checkout (checkout)
+  "Return CHECKOUT as one line of Lisp."
+  (pcase-let ((`(,classes ,path ,branch . ,plist) checkout))
+    (concat (format "(%S %S %S" classes path branch)
+            (mapconcat (lambda (pair) (format " %S %S" (car pair) (cdr pair)))
+                       (cl-loop for (key value) on plist by #'cddr collect (cons key value))
+                       "")
+            ")")))
+
+(defun monk-dev-projects-text (projects variable)
+  "Return PROJECTS as the text of a projects file that sets VARIABLE.
+One project per block: the name and remote on the first line, the
+note and each checkout on lines of their own."
+  (with-temp-buffer
+    (insert (format ";;; %s --- projects for `%s'  -*- lexical-binding: t; -*-\n\n"
+                    "monk.projects.el" variable)
+            ";; Written by `monk-dev-edit'.  Hand edits are kept as long as the file\n"
+            ";; stays one setq of the variable; comments are not.  Shape: see the\n"
+            ";; Projects section of monk-dev.el; `:note' holds a word about a project.\n\n"
+            (format "(setq %s\n      '(" variable))
+    (let ((first t))
+      (dolist (project projects)
+        (pcase-let ((`(,name ,remote ,note ,checkouts) (monk-dev-project-parts project)))
+          (insert (if first "" "\n        ") (format "(%S %S" name remote))
+          (setq first nil)
+          (when note (insert "\n         :note " (format "%S" note)))
+          (dolist (checkout checkouts)
+            (insert "\n         " (monk-dev--print-checkout checkout)))
+          (insert ")"))))
+    (insert "))\n")
+    (buffer-string)))
+
+(defun monk-dev-write-projects (projects file variable)
+  "Write PROJECTS to FILE as a `setq' of VARIABLE, after validating them.
+Return FILE."
+  (monk-dev-validate-projects projects)
+  (with-temp-file file
+    (insert (monk-dev-projects-text projects variable)))
+  file)
 
 ;;;; The resource
 
@@ -687,7 +794,7 @@ Nil means a push is in order: the resource allows it, the checkout is
 there on a branch with an upstream, it is ahead and not behind."
   (let ((r (monk-dev-state-resource state)))
     (cond
-     ((not (oref r push)) "push off for this checkout")
+     ((not (oref r push)) "push off (:push nil)")
      ((not (monk-dev-state-present state)) "no checkout")
      ((monk-dev-state-error state) (monk-dev-state-error state))
      ((equal "HEAD" (monk-dev-state-current state)) "detached HEAD")
@@ -772,8 +879,8 @@ branch.  A checkout ahead lists its commits, one per line.
 Uncommitted and untracked files get a line that starts with
 `monk-dev-uncommitted-label'.  Then two shared lines, each when it
 has members: `on another branch or repo: NAME (tzz fork, branch x)'
-for the checkouts that stray from their project line
-(`monk-dev-state-elsewhere'), level or not; and `up to date: NAME
+for the checkouts that stray from their project line, level or not
+\(`monk-dev-state-elsewhere'); and `up to date: NAME
 NAME...' for the quiet ones."
   (let* ((loud (seq-remove #'monk-dev-state-level-p states))
          (elsewhere (seq-filter #'monk-dev-state-elsewhere states))
@@ -925,13 +1032,31 @@ reach the session.  Return the `monk-exec'."
                         (monk-machine-expand machine (oref (monk-dev-state-resource state) name)))))))
 
 (defun monk-dev-push-lines (results)
-  "Return RESULTS of `monk-dev-push' as lines of (KIND . TEXT) segments."
-  (mapcar (lambda (result)
-            (pcase-let ((`(,state ,status ,note) result))
-              (list (cons 'project (oref (monk-dev-state-resource state) project))
-                    (cons (pcase status ('pushed 'ahead) ('failed 'dirty) (_ 'ok)) (format "  %s: " status))
-                    (cons (if (string-search monk-dev-uncommitted-label note) 'dirty 'note) note))))
-          results))
+  "Return RESULTS of `monk-dev-push' as lines of (KIND . TEXT) segments.
+A pushed or failed checkout has a line of its own, the files a push
+left behind in red; the skipped share one line per reason, in the
+order the reasons first came up: `nothing to push: NAME NAME'."
+  (let ((lines nil) (reasons nil))
+    (dolist (result results)
+      (pcase-let ((`(,state ,status ,note) result))
+        (let ((project (oref (monk-dev-state-resource state) project)))
+          (pcase status
+            ('pushed
+             (let ((left (string-search (concat "; " monk-dev-uncommitted-label) note)))
+               (push (append (list (cons 'project project)
+                                   (cons 'ahead (concat "  " (if left (substring note 0 left) note))))
+                             (and left (list (cons 'dirty (substring note left)))))
+                     lines)))
+            ('failed (push (list (cons 'project project) (cons 'dirty (concat "  " note))) lines))
+            (_ (let ((cell (assoc note reasons)))
+                 (if cell
+                     (setcdr cell (append (cdr cell) (list project)))
+                   (setq reasons (append reasons (list (list note project)))))))))))
+    (dolist (reason reasons)
+      (push (list (cons 'ok (concat (car reason) ": "))
+                  (cons 'note (string-join (cdr reason) " ")))
+            lines))
+    (nreverse lines)))
 
 ;;;; The agent's keys
 
@@ -1025,7 +1150,7 @@ Nil, with a line, when the policy has none."
   (monk-agent-key-after-run ?P "push" #'monk-dev--push-now))
 
 (defun monk-dev-agent-key-magit ()
-  "The C-p key: the first checkout with uncommitted work, in the session's Magit.
+  "The control-p key: the first checkout with uncommitted work, in Magit.
 Reads the checkouts without a fetch and acts at once, during a run
 too: it only opens a buffer in the session."
   (let* ((states (monk-dev--agent-states nil))
