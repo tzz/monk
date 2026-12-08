@@ -1413,7 +1413,7 @@ clean to push, refuses what is behind, and names what it left."
           (should (equal '("new") (monk-dev-state-untracked s)))
           (should (equal '("add b" "add a") (mapcar (lambda (c) (substring c (1+ (string-search " " c)))) (monk-dev-state-commits s))))
           (should (string-match-p "behind" (monk-dev-state-pushable-p s))))
-        (should (equal "push off for this checkout" (monk-dev-state-pushable-p (funcall by "frozen"))))
+        (should (equal "push off (:push nil)" (monk-dev-state-pushable-p (funcall by "frozen"))))
         (should (equal "no checkout" (monk-dev-state-pushable-p (funcall by "missing"))))
         (should-not (monk-dev-state-present (funcall by "missing")))
         ;; the summary
@@ -1457,9 +1457,18 @@ clean to push, refuses what is behind, and names what it left."
           (should (equal '(pushed skipped skipped skipped skipped skipped) (mapcar #'cadr results)))
           (should (string-match-p "behind origin/main by 1; pull first"
                                   (nth 2 (seq-find (lambda (r) (eq 'skipped (nth 1 r))) results))))
-          ;; the lines name the project and the verdict
-          (should (string-match-p "\\`dev  pushed: pushed 2"
-                                  (mapconcat #'cdr (car (monk-dev-push-lines results)) ""))))))))
+          ;; the lines: the push on its own, the skipped grouped by reason
+          (let ((lines (mapcar #'monk-dev-line-text (monk-dev-push-lines results))))
+            (should (string-match-p "\\`dev  pushed 2 to .* main; UNCOMMITTED 2 left behind: f, new\\'" (car lines)))
+            (should (member "nothing to push: clean quiet" lines))
+            (should (member "push off (:push nil): frozen" lines))
+            (should (member "no checkout: missing" lines))
+            (should (member "behind origin/main by 1; pull first: stale" lines))
+            (should (= 5 (length lines))))
+          ;; the files left behind are the red part of the pushed line
+          (let ((first (car (monk-dev-push-lines results))))
+            (should (eq 'dirty (car (car (last first)))))
+            (should (string-prefix-p "; UNCOMMITTED 2" (cdr (car (last first)))))))))))
 
 (ert-deftest monk-test-dev-keys-on-the-terminal-and-in-monk ()
   "The agent's d prints the summary, P pushes; d in *monk* opens *monk-dev* for
@@ -1500,7 +1509,7 @@ the machine at point, where D fills the diff buffer and P pushes after a yes."
           (monk-agent--serve-queued-key-actions)
           (should-not monk-agent--queued-key-actions))
         ;; P: pushed, the uncommitted file named
-        (should (seq-find (lambda (l) (string-match-p "\\`dev  pushed: pushed 1 to .* main; UNCOMMITTED 1 left behind: g\\'" l)) printed))
+        (should (seq-find (lambda (l) (string-match-p "\\`dev  pushed 1 to .* main; UNCOMMITTED 1 left behind: g\\'" l)) printed))
         (should (equal (monk-test-git dev "rev-parse" "HEAD") (monk-test-git origin "rev-parse" "main")))
         ;; a policy without checkouts says so
         (setq printed nil)
@@ -1572,7 +1581,7 @@ the machine at point, where D fills the diff buffer and P pushes after a yes."
             (should (equal (monk-test-git dev "rev-parse" "HEAD") (monk-test-git origin "rev-parse" "main")))
             (let ((text (buffer-substring-no-properties (point-min) (point-max))))
               (should (string-match-p "^dev  .*  up to date$" text))
-              (should (string-match-p "^dev  pushed: pushed 1 to " text)))
+              (should (string-match-p "^dev  pushed 1 to " text)))
             (kill-buffer monk-dev-diff-buffer-name)
             (kill-buffer monk-dev-buffer-name)))))))
 
@@ -1628,6 +1637,121 @@ and ahead against origin, and pushed to origin."
           (should (string-match-p (format "\\`pushed 2 to %s main\\'" (regexp-quote fork)) (nth 2 result))))
         (should (equal (monk-test-git dev "rev-parse" "HEAD") (monk-test-git fork "rev-parse" "main")))
         (should-not (equal (monk-test-git dev "rev-parse" "HEAD") (monk-test-git upstream "rev-parse" "main")))))))
+
+(defvar monk-test-projects nil
+  "A projects variable for the editor tests; the file sets it.")
+
+(ert-deftest monk-test-dev-projects-file-round-trip ()
+  "A projects file is one setq of the variable; it reads back as written, with
+the notes; a bad shape is refused on both sides."
+  (require 'monk-dev)
+  (monk-test-with-tmpdir dir
+    (let* ((file (concat dir "monk.projects.el"))
+           (projects '(("efrit" "git@example.invalid:o/efrit.git"
+                        :note "my branch while the PR is open"
+                        (development "~/src/efrit" "tzz/pr" :load-path "lisp")
+                        (testbed "~/source/efrit" "tzz/pr" :load-path ("lisp" "dev") :after ("make compile") :push nil))
+                       ("plain" "https://example.invalid/plain.git"
+                        ((development testbed) "~/source/plain" "main" :pull nil :worktree-of "~/main")))))
+      (should-not (monk-dev-read-projects file 'monk-test-projects))
+      (monk-dev-write-projects projects file 'monk-test-projects)
+      (should (equal projects (monk-dev-read-projects file 'monk-test-projects)))
+      ;; the note is where the parts say, the checkouts without it
+      (should (equal '("efrit" "git@example.invalid:o/efrit.git" "my branch while the PR is open")
+                     (seq-take (monk-dev-project-parts (car projects)) 3)))
+      (should (= 2 (length (nth 3 (monk-dev-project-parts (car projects))))))
+      ;; loading the file sets the variable, as the policy does
+      (let ((monk-test-projects nil))
+        (load file nil t)
+        (should (equal projects monk-test-projects)))
+      ;; the text: one block per project, a line per checkout
+      (let ((text (monk-dev-projects-text projects 'monk-test-projects)))
+        (should (string-match-p "^(setq monk-test-projects\n      '((\"efrit\" \"git@example.invalid:o/efrit.git\"\n         :note \"my branch while the PR is open\"\n         (development \"~/src/efrit\" \"tzz/pr\" :load-path \"lisp\")\n" text))
+        (should (string-match-p "\n        (\"plain\" " text)))
+      ;; a bare list reads too; another form does not; a bad entry does not write
+      (with-temp-file file (insert "((\"x\" \"u\" (t \"~/x\" \"main\")))\n"))
+      (should (equal '(("x" "u" (t "~/x" "main"))) (monk-dev-read-projects file 'monk-test-projects)))
+      (with-temp-file file (insert "(defconst other '((\"x\" \"u\")))\n"))
+      (should-error (monk-dev-read-projects file 'monk-test-projects) :type 'monk-policy-error)
+      (should-error (monk-dev-write-projects '(("x" "u" (t "~/x"))) file 'monk-test-projects) :type 'monk-policy-error)
+      (should-error (monk-dev-project-parts '("x" "u" :nope 1)) :type 'monk-policy-error)
+      (should-error (monk-dev-project-parts '("x" "u" :note 1)) :type 'monk-policy-error))))
+
+(ert-deftest monk-test-dev-edit-buffer ()
+  "The editor draws projects as folds with checkout lines, edits the list in
+memory with the header saying unsaved, and s writes the file and sets the
+variable."
+  (require 'monk-dev-edit)
+  (monk-test-with-tmpdir dir
+    (let* ((file (concat dir "monk.projects.el"))
+           (monk-test-projects '(("efrit" "git@example.invalid:o/efrit.git"
+                                  :note "while the PR is open"
+                                  (development "~/src/efrit" "tzz/pr" :load-path "lisp")
+                                  (testbed "~/source/efrit" "tzz/pr" :load-path "lisp" :push nil))
+                                 ("pills" "git@example.invalid:o/pills.git"
+                                  (testbed "~/source/pills" "main" :load-path "")))))
+      (cl-letf (((symbol-function 'pop-to-buffer) (lambda (buffer &rest _) (set-buffer buffer)))
+                ((symbol-function 'y-or-n-p) (lambda (_prompt) t)))
+        (unwind-protect
+            (progn
+              (monk-dev-edit 'monk-test-projects file)
+              (should (equal monk-dev-edit-buffer-name (buffer-name)))
+              (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+                (should (string-match-p "^. efrit  git@example.invalid:o/efrit.git\n    while the PR is open\n    development  ~/src/efrit tzz/pr  load-path \"lisp\" \n    testbed      ~/source/efrit tzz/pr  load-path \"lisp\"   push off \n" text))
+                (should (string-match-p "^. pills  " text)))
+              (should-not monk-dev-edit--dirty)
+              ;; point on the testbed line: e sets its branch; the list changes, not the variable
+              (goto-char (point-min))
+              (monk-dev-edit-next 2)
+              (should (equal '("efrit" . 1) (monk-dev-edit--at-point)))
+              (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "main")))
+                (monk-dev-edit-field 'branch))
+              (should monk-dev-edit--dirty)
+              (should (equal '(testbed "~/source/efrit" "main" :load-path "lisp" :push nil)
+                             (nth 1 (nth 3 (monk-dev-project-parts (car monk-dev-edit--projects))))))
+              (should (equal "tzz/pr" (nth 2 (nth 4 (car monk-test-projects)))))
+              ;; push on again drops the key; pull off adds one
+              (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) t)))
+                (monk-dev-edit-field 'push))
+              (cl-letf (((symbol-function 'y-or-n-p) (lambda (_prompt) nil)))
+                (monk-dev-edit-field 'pull))
+              (should (equal '(testbed "~/source/efrit" "main" :load-path "lisp" :pull nil)
+                             (nth 1 (nth 3 (monk-dev-project-parts (car monk-dev-edit--projects))))))
+              (should (string-match-p "pull off" (buffer-substring-no-properties (line-beginning-position) (line-end-position))))
+              ;; move it above the development line, then add a checkout and a project
+              (monk-dev-edit-move-up)
+              (should (equal '("efrit" . 0) (monk-dev-edit--at-point)))
+              (should (eq 'testbed (car (nth 0 (nth 3 (monk-dev-project-parts (car monk-dev-edit--projects)))))))
+              (monk-dev-edit-add-checkout 'development "~/other/efrit" "wip")
+              (should (equal '("efrit" . 2) (monk-dev-edit--at-point)))
+              (should (= 3 (length (nth 3 (monk-dev-project-parts (car monk-dev-edit--projects))))))
+              (monk-dev-edit-add-project "monk" "git@example.invalid:o/monk.git")
+              (should (equal '("monk" . nil) (monk-dev-edit--at-point)))
+              (should (equal '("efrit" "monk" "pills") (mapcar #'car monk-dev-edit--projects)))
+              (should-error (monk-dev-edit-add-project "pills" "u") :type 'user-error)
+              ;; rename and note through the field editor on the heading
+              (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "monk-dev")))
+                (monk-dev-edit-field 'name))
+              (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "configuration management")))
+                (monk-dev-edit-field 'note))
+              (should (equal '("monk-dev" "git@example.invalid:o/monk.git" :note "configuration management")
+                             (nth 1 monk-dev-edit--projects)))
+              ;; delete the pills project
+              (goto-char (monk-dev-edit--position-of '("pills" . nil)))
+              (monk-dev-edit-delete)
+              (should (equal '("efrit" "monk-dev") (mapcar #'car monk-dev-edit--projects)))
+              ;; save: the file has it all, the variable follows, the header is clean
+              (monk-dev-edit-save)
+              (should-not monk-dev-edit--dirty)
+              (should (equal monk-dev-edit--projects monk-test-projects))
+              (should (equal monk-dev-edit--projects (monk-dev-read-projects file 'monk-test-projects)))
+              (should (equal '(testbed "~/source/efrit" "main" :load-path "lisp" :pull nil)
+                             (nth 4 (car monk-test-projects))))
+              ;; an invalid edit is refused before it reaches the list
+              (should-error (monk-dev-edit--apply '(("x" "u" (t "~/x")))) :type 'monk-policy-error)
+              (should (equal '("efrit" "monk-dev") (mapcar #'car monk-dev-edit--projects))))
+          (when (get-buffer monk-dev-edit-buffer-name)
+            (kill-buffer monk-dev-edit-buffer-name)))))))
 
 (ert-deftest monk-test-dev-load-path-file ()
   "The load-path file lists (PROJECT . DIRECTORY) for every :load-path, home
