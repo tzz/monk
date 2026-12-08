@@ -742,7 +742,7 @@ reuses it."
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "q") #'monk-ui-quit)
     (define-key map (kbd "RET") #'monk-ui-show-machine)
-    (define-key map (kbd "d") #'monk-ui-show-machine)
+    (define-key map (kbd "d") #'monk-ui-dev)
     (define-key map (kbd "TAB") #'monk-ui-toggle-fold)
     (define-key map (kbd "<tab>") #'monk-ui-toggle-fold)
     (define-key map (kbd "<backtab>") #'monk-ui-fold-all)
@@ -848,7 +848,7 @@ act on a machine take the machine of the heading or line at point.
       (message "%s" (substitute-command-keys
                      "AGENT: \\[monk-ui-rerun] plan on the agent  \\[monk-ui-apply] apply on the agent  \\[monk-ui-toggle-watch-mode] switch the agent's watch between assisted and autopilot  \\[monk-ui-show-watch-log] the agent's file-event log  \\[monk-ui-drop-request] drop the pending request  \\[monk-ui-disconnect] disconnect  |  \\[monk-ui-show-machine] detail  \\[monk-ui-inspect-machine] facts  \\[monk-ui-find-definition] source  \\[monk-ui-query] query  \\[monk-ui-history] history  \\[monk-ui-toggle-style] svg/text  \\[monk-ui-quit] quit"))
     (message "%s" (substitute-command-keys
-                 "\\[monk-ui-toggle-fold] fold  \\[monk-ui-fold-all] fold all  \\[monk-ui-next-machine]/\\[monk-ui-previous-machine] machines  \\[monk-ui-show-machine] detail  \\[monk-ui-inspect-machine] facts  \\[monk-ui-find-definition] source  \\[monk-ui-query] query  \\[monk-ui-history] history  \\[monk-ui-inventory] inventory  \\[monk-ui-apply] apply plan  \\[monk-ui-show-plan] show plan  \\[monk-ui-show-watch-log] file-event log of the watch  \\[monk-ui-toggle-watch-mode] watch assisted/autopilot  \\[monk-ui-toggle-style] svg/text  \\[monk-ui-rerun] rerun (C-u: redraw only)  \\[monk-ui-import] import ansible/salt  \\[monk-ui-export] export  \\[monk-ui-quit] quit"))))
+                 "\\[monk-ui-toggle-fold] fold  \\[monk-ui-fold-all] fold all  \\[monk-ui-next-machine]/\\[monk-ui-previous-machine] machines  \\[monk-ui-show-machine] detail  \\[monk-ui-dev] checkouts: push summary, diff, push  \\[monk-ui-inspect-machine] facts  \\[monk-ui-find-definition] source  \\[monk-ui-query] query  \\[monk-ui-history] history  \\[monk-ui-inventory] inventory  \\[monk-ui-apply] apply plan  \\[monk-ui-show-plan] show plan  \\[monk-ui-show-watch-log] file-event log of the watch  \\[monk-ui-toggle-watch-mode] watch assisted/autopilot  \\[monk-ui-toggle-style] svg/text  \\[monk-ui-rerun] rerun (C-u: redraw only)  \\[monk-ui-import] import ansible/salt  \\[monk-ui-export] export  \\[monk-ui-quit] quit"))))
 
 (declare-function monk-watch-status "monk-watch")
 (declare-function monk-watch-toggle-mode "monk-watch")
@@ -1999,6 +1999,29 @@ In an apply with a plan, results that differ from the plan come first."
   (interactive)
   (pop-to-buffer (monk-ui-detail-buffer (or machine-name (monk-ui-machine-at-point)
                                             (user-error "No machine at point")))))
+
+(declare-function monk-dev-show "monk-dev" (machine resources &optional fetch))
+(declare-function monk-dev-resources-p "monk-dev" (resources))
+
+(defun monk-ui-dev (&optional fetch)
+  "Show the checkouts of the machine at point: the push ahead, the uncommitted.
+The checkouts are the `monk-checkout' resources of this buffer's
+policy for that machine; without a machine at point, the first of the
+run.  With FETCH (\\[universal-argument]), fetch first.  In the
+buffer that opens, D is the full diff and P the push."
+  (interactive "P")
+  (require 'monk-dev)
+  (let* ((run (or monk-ui--live-run monk-ui--run))
+         (name (or (monk-ui-machine-at-point)
+                   (and run (oref (car (monk-run-machines run)) name))
+                   (user-error "No machine at point and no run in this buffer")))
+         (machine (or (monk-ui--run-machine name)
+                      (user-error "No machine called %s in this run" name)))
+         (policy (and run (monk-run-policy run)))
+         (resources (and policy (monk-dev-resources-p (monk-compile machine policy)))))
+    (unless resources
+      (user-error "The policy has no checkouts for %s" name))
+    (monk-dev-show machine resources fetch)))
 
 (defun monk-ui-detail-buffer (name)
   "Fill and return the detail buffer for machine NAME, without showing it.
