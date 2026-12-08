@@ -3121,6 +3121,19 @@ inside a walked tree is dropped, and ~ itself is never walked."
     (should (= 7 (string-width (monk-cli-elide "~/.config/very/long/path/name" 7)))))
   (let ((monk-cli--utf8 nil))
     (should (equal "ab...jk" (monk-cli-elide "abcdefghijk" 7))))
+  ;; fit: SGR is free; double spaces go first, then the tail under a mark;
+  ;; a cut inside a colored span closes it, a cut after a reset adds none
+  (let ((monk-cli--utf8 t))
+    (should (equal "ab  cd" (monk-cli-fit "ab  cd" 6)))
+    (should (equal "ab cd" (monk-cli-fit "ab  cd" 5)))
+    (should (equal "\e[36mab\e[0m  cd" (monk-cli-fit "\e[36mab\e[0m  cd" 6)))
+    (should (equal "\e[36mab\e[0m c…" (monk-cli-fit "\e[36mab\e[0m  cde" 5)))
+    (should (equal "\e[90mabc\e[0m…" (monk-cli-fit "\e[90mabcdef\e[0m" 4)))
+    (should (= 4 (monk-cli-visible-width (monk-cli-fit "\e[90mabcdef\e[0m" 4))))
+    (should (equal "日…" (monk-cli-fit "日本語" 4)))
+    (should (= 7 (monk-cli-visible-width "\e[1m\e[36mabcdefg\e[0m"))))
+  (let ((monk-cli--utf8 nil))
+    (should (equal "abcd..." (monk-cli-fit "abcdefghij" 7))))
   ;; no tty: glyphs still, but no SGR
   (let ((monk-cli--tty nil) (monk-cli--utf8 t) (monk-cli-color 'auto))
     (should (equal "✓" (monk-cli-glyph monk-status-kept)))
@@ -3134,6 +3147,47 @@ inside a walked tree is dropped, and ~ itself is never walked."
       (should-not (monk-cli-color-p)))
     (cl-letf (((symbol-function 'getenv) (lambda (v) (cond ((equal v "TERM") "xterm")))))
       (should (monk-cli-color-p)))))
+
+(ert-deftest monk-test-cli-in-place-lines-stop-short-of-the-edge ()
+  "The watching line and the run status line never reach the terminal's last
+column, and the width is asked again after the refresh interval.
+Live 2026-12-08: the watching line grew to exactly the width of the
+terminal and every redraw after a resize left a copy of it behind."
+  (require 'monk-cli)
+  (let* ((out nil) (sizes (list 40 30)) (asked 0)
+         (m (monk-test-machine))
+         (monk-cli--tty t) (monk-cli--utf8 t) (monk-cli-color t)
+         (monk-cli--columns nil) (monk-cli--columns-time 0)
+         (monk-cli-columns-refresh-interval 60)
+         (monk-cli--current nil) (monk-cli--frame 0)
+         (monk-cli--idle-text-function
+          (lambda () "watching 28 dir(s) 36 link(s)  0 run(s)  up 1d 09h 25m 11s  full in 00h 34m 49s  source: fswatch  updates: 11")))
+    (cl-letf (((symbol-function 'monk-cli--write) (lambda (text) (push text out)))
+              ((symbol-function 'monk-cli--terminal-size-columns)
+               (lambda () (cl-incf asked) (or (pop sizes) 30))))
+      (monk-cli--draw-idle)
+      (should (= 1 asked))
+      (should (string-prefix-p "\r\e[2K" (car out)))
+      (should (= 39 (monk-cli-visible-width (substring (car out) 5))))
+      (should (string-suffix-p "…" (car out)))
+      ;; within the interval the terminal is not asked again
+      (monk-cli--draw-idle)
+      (should (= 1 asked))
+      ;; after it, the new width applies to the next redraw
+      (setq monk-cli--columns-time (- (float-time) 61))
+      (monk-cli--draw-idle)
+      (should (= 2 asked))
+      (should (= 29 (monk-cli-visible-width (substring (car out) 5))))
+      ;; the run status line too, with a resource name wider than the terminal
+      (let ((monk-cli--current (monk-node-create
+                                :machine m :index 0
+                                :resource (monk-directory-resource :name (concat "~/" (make-string 80 ?x)))))
+            (monk-cli--machine-width 6) (monk-cli--type-width 9)
+            (monk-cli--total 78) (monk-cli--done 42) (monk-cli--pass 1) (monk-cli--dry-run nil))
+        (monk-cli--draw-status)
+        (should (string-match-p "pass 1 42/78" (car out)))
+        (should (= 29 (monk-cli-visible-width (substring (car out) 5))))
+        (should-not (string-search "\n" (car out)))))))
 
 (ert-deftest monk-test-cli-progress-prints-changes-and-sizes-columns ()
   "Without a tty the hook prints changed and failed results as aligned lines."

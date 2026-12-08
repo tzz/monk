@@ -34,6 +34,10 @@
 ;;
 ;; Columns are sized once per run from the longest machine name and
 ;; type name in the run, so the line does not jump between resources.
+;; Every line rewritten in place stops one column short of the
+;; terminal's width (`monk-cli-fit'): a line that reaches the last
+;; column leaves the cursor at the edge, where the next redraw or a
+;; resize scatters copies of it down the screen.
 ;; When standard error is not a terminal (a pipe, a log file, launchd),
 ;; nothing is rewritten: the permanent lines and the summary print as
 ;; before, and no spinner bytes reach the log.
@@ -68,6 +72,12 @@
 Slower than the run spinner: nothing is happening, it only says the
 agent is alive.  Nil turns the idle line off."
   :type '(choice (const nil) number))
+
+(defcustom monk-cli-columns-refresh-interval 60
+  "Seconds the terminal width is trusted before `stty size' is asked again.
+A resize is missed for at most this long; the lines rewritten in
+place are fitted to the new width at the next redraw after it."
+  :type 'number)
 
 (defconst monk-cli-ascii-spinner-frames ["|" "/" "-" "\\"]
   "Spinner frames for a terminal without UTF-8.")
@@ -137,25 +147,48 @@ link to /dev/fd/2.  In a live Emacs this is always nil."
               (and (not (equal term "dumb")) (not (string-empty-p term))))))))
 
 (defvar monk-cli--columns nil
-  "Terminal width found at enable time, or nil.")
+  "Terminal width last found, or nil.")
+
+(defvar monk-cli--columns-time 0
+  "When `monk-cli--columns' was found, as `float-time'.")
+
+(defun monk-cli--terminal-size-columns ()
+  "Return the width `stty size' reports for the terminal, or nil.
+The terminal is the device standard error sits on, the one the key
+reader uses; /dev/tty is the fallback, which a process without a
+controlling terminal does not have."
+  (let* ((device (or (monk-cli-stderr-device) "/dev/tty"))
+         (out (with-output-to-string
+                (with-current-buffer standard-output
+                  (call-process "sh" nil t nil "-c"
+                                (format "stty size 2>/dev/null <%s" (shell-quote-argument device)))))))
+    (save-match-data
+      (and (string-match "[0-9]+ \\([0-9]+\\)" out)
+           (let ((n (string-to-number (match-string 1 out))))
+             (and (> n 0) n))))))
 
 (defun monk-cli-columns ()
-  "Return the terminal width: $COLUMNS, else `stty size' on the tty, else 80.
-Asked once per `monk-cli-enable'; the shell keeps $COLUMNS current
-only for its own children, so a resize during a long run is missed."
-  (or monk-cli--columns
-      (setq monk-cli--columns
-            (or (let ((c (getenv "COLUMNS")))
-                  (and c (> (string-to-number c) 0) (string-to-number c)))
-                (and monk-cli--tty
-                     (let ((out (with-output-to-string
-                                  (with-current-buffer standard-output
-                                    (call-process "sh" nil t nil "-c"
-                                                  "stty size 2>/dev/null </dev/tty")))))
-                       (and (string-match "[0-9]+ \\([0-9]+\\)" out)
-                            (let ((n (string-to-number (match-string 1 out))))
-                              (and (> n 0) n)))))
-                80))))
+  "Return the terminal width: `stty size' on the tty, else $COLUMNS, else 80.
+The shell keeps $COLUMNS current only for its own children and rarely
+exports it, so the terminal is asked first, and asked again after
+`monk-cli-columns-refresh-interval' seconds: a resize during a long
+run or a long watch is picked up at the next redraw after that."
+  (when (or (null monk-cli--columns)
+            (> (- (float-time) monk-cli--columns-time) monk-cli-columns-refresh-interval))
+    (setq monk-cli--columns
+          (or (and monk-cli--tty (monk-cli--terminal-size-columns))
+              (let ((c (getenv "COLUMNS")))
+                (and c (> (string-to-number c) 0) (string-to-number c)))
+              80)
+          monk-cli--columns-time (float-time)))
+  monk-cli--columns)
+
+(defun monk-cli-fit-width ()
+  "Return the columns a line rewritten in place may use: the width less one.
+A line that reaches the last column leaves the cursor at the edge;
+the terminal then wraps it or holds it there, and the next redraw or
+a resize scatters copies of the line down the screen."
+  (max 1 (1- (monk-cli-columns))))
 
 ;;;; Formatting
 
@@ -188,6 +221,47 @@ only for its own children, so a resize during a long run is missed."
   "Return TEXT padded with spaces to WIDTH display columns."
   (let ((w (string-width text)))
     (if (>= w width) text (concat text (make-string (- width w) ?\s)))))
+
+(defconst monk-cli-sgr-regexp "\e\\[[0-9;]*m"
+  "One SGR sequence, as `monk-cli--color' writes them: zero columns wide.")
+
+(defconst monk-cli-sgr-reset "\e[0m"
+  "The SGR sequence that ends a colored span.")
+
+(defun monk-cli-visible-width (text)
+  "Return the display width of TEXT with its SGR sequences not counted."
+  (string-width (replace-regexp-in-string monk-cli-sgr-regexp "" text t t)))
+
+(defun monk-cli--cut-visible (text width)
+  "Return the longest prefix of TEXT at most WIDTH columns wide, SGR kept.
+A cut inside a colored span gets the reset appended, so the color
+does not run on into what follows."
+  (let ((pos 0) (used 0) (end (length text)) (open nil) (done nil))
+    (while (and (< pos end) (not done))
+      (if (and (eq (aref text pos) ?\e)
+               (eq (string-match monk-cli-sgr-regexp text pos) pos))
+          (setq open (not (equal (match-string 0 text) monk-cli-sgr-reset))
+                pos (match-end 0))
+        (let ((w (char-width (aref text pos))))
+          (if (> (+ used w) width)
+              (setq done t)
+            (setq used (+ used w)
+                  pos (1+ pos))))))
+    (concat (substring text 0 pos) (if open monk-cli-sgr-reset ""))))
+
+(defun monk-cli-fit (text width)
+  "Return TEXT at most WIDTH columns wide, as the terminal counts them.
+SGR sequences are free.  A line too wide first loses the second space
+of each double-space separator; one still too wide loses its tail
+under an ellipsis."
+  (save-match-data
+    (if (<= (monk-cli-visible-width text) width)
+        text
+      (let ((tight (replace-regexp-in-string "  +" " " text t t)))
+        (if (<= (monk-cli-visible-width tight) width)
+            tight
+          (let ((mark (if monk-cli--utf8 "…" "...")))
+            (concat (monk-cli--cut-visible tight (max 0 (- width (string-width mark)))) mark)))))))
 
 ;;;; State of the run in progress
 
@@ -257,9 +331,9 @@ only for its own children, so a resize during a long run is missed."
               (monk-cli-elide (oref (monk-node-resource node) name) name-width)))))
 
 (defun monk-cli--draw-status ()
-  "Rewrite the status line in place."
+  "Rewrite the status line in place, fitted to the terminal."
   (when monk-cli--tty
-    (monk-cli--write (concat "\r\e[2K" (monk-cli--status-text)))
+    (monk-cli--write (concat "\r\e[2K" (monk-cli-fit (monk-cli--status-text) (monk-cli-fit-width))))
     (setq monk-cli--status-shown t)))
 
 (defun monk-cli--tick ()
@@ -293,13 +367,16 @@ not touch anything.  Purple, like would-repair.")
 ;; Permanent lines go above it as before.
 
 (defun monk-cli--draw-idle ()
-  "Rewrite the watching line in place."
+  "Rewrite the watching line in place, fitted to the terminal."
   (when (and monk-cli--tty (not monk-cli--current))
     (cl-incf monk-cli--frame)
-    (monk-cli--write (concat "\r\e[2K" (monk-cli-spinner-frame) " "
-                             (monk-cli--color "90" (or (and monk-cli--idle-text-function
-                                                            (funcall monk-cli--idle-text-function))
-                                                       "watching"))))
+    (monk-cli--write
+     (concat "\r\e[2K"
+             (monk-cli-fit (concat (monk-cli-spinner-frame) " "
+                                   (monk-cli--color "90" (or (and monk-cli--idle-text-function
+                                                                  (funcall monk-cli--idle-text-function))
+                                                             "watching")))
+                           (monk-cli-fit-width))))
     (setq monk-cli--status-shown t)))
 
 (defun monk-cli-idle-start (text-function)
@@ -617,6 +694,7 @@ Detects the terminal once.  Safe to call more than once."
   (setq monk-cli--tty (monk-cli-stderr-tty-p)
         monk-cli--utf8 (monk-cli-utf8-p)
         monk-cli--columns nil
+        monk-cli--columns-time 0
         monk-batch-print-function #'monk-cli-print-line)
   (add-hook 'monk-progress-functions #'monk-cli--progress)
   monk-cli--tty)
