@@ -5,7 +5,7 @@
 ;; Author: Teodor Zlatanov <tzz@lifelogs.com>
 ;; Keywords: tools, unix, files, processes, comm
 ;; Package-Requires: ((emacs "29.1"))
-;; Version: 0.18.0
+;; Version: 0.19.0
 ;; URL: https://github.com/tzz/monk
 
 ;; Licensed under the Apache License, Version 2.0 (the "License");
@@ -82,12 +82,12 @@
 
 ;;;; Version
 
-(defconst monk-version "0.18.0"
+(defconst monk-version "0.19.0"
   "Monk's version.  Patch for small work, minor for a large ask.
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-08.1"
+(defconst monk-build "2026-12-08.4"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -4737,6 +4737,11 @@ the report shows them elsewhere."
           (:clone (push (format "clone %s (%s)" (car value) (cadr value)) parts))
           (:checkout (push (format "checkout %s → %s" (car value) (cadr value)) parts))
           (:behind (push (format "fast-forward to %s" (if (stringp value) (substring value 0 (min 8 (length value))) value)) parts))
+          (:worktree (push (format "worktree of %s (%s)" (car value) (cadr value)) parts))
+          (:ahead (push (format "rebase %d local commit%s onto it" value (if (eql value 1) "" "s")) parts))
+          (:dirty (push (format "%d uncommitted (%s): skip" (length value)
+                                (truncate-string-to-width (string-join value ", ") 60 nil nil "…"))
+                        parts))
           (:enabled (push (format "%s → %s" (car value) (if (cadr value) "enabled" "disabled")) parts))
           (:started (push (format "%s → %s" (car value) (if (cadr value) "started" "stopped")) parts))
           (:live (push (format "live %s → %s" (car value) (cadr value)) parts))

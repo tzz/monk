@@ -230,11 +230,17 @@ https and git URLs carry their scheme's port; `user@host:path' and
   (delete-dups (append (cl-call-next-method)
                        (delq nil (list (monk-url-endpoint (oref r repo)))))))
 
+(defun monk-git-checkout-p (full)
+  "Return non-nil when FULL is a git checkout.
+A clone has a `.git' directory; a worktree has a `.git' file that
+names its repository.  Both answer to git."
+  (file-exists-p (expand-file-name ".git" full)))
+
 (cl-defmethod monk-check ((r monk-git-resource) (m monk-machine))
   (let ((full (monk-machine-path m (oref r name) (oref r sudo)))
         (branch (or (oref r branch) monk-git-default-branch)))
     (cond
-     ((not (file-directory-p (expand-file-name ".git" full)))
+     ((not (monk-git-checkout-p full))
       (when (and (file-exists-p full)
                  (directory-files full nil directory-files-no-dot-files-regexp))
         (signal 'monk-resource-error
@@ -307,7 +313,7 @@ Without a checkout, (FULL BRANCH).  Signal when the directory is not
 empty and not a checkout."
   (let ((full (monk-machine-path m (oref r name) (oref r sudo)))
         (branch (or (oref r branch) monk-git-default-branch)))
-    (if (file-directory-p (expand-file-name ".git" full))
+    (if (monk-git-checkout-p full)
         (list full branch
               (monk--git r m "rev-parse" "--abbrev-ref" "HEAD")
               (monk--git r m "rev-parse" "HEAD"))

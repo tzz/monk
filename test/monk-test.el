@@ -1156,6 +1156,486 @@ ref') prunes origin and fetches again; other fetch failures propagate."
       (let ((run (monk-test-converge (lambda (_m) (monk-git clone origin :branch "main" :update nil)))))
         (should (eq 'kept (monk-test-status run clone)))))))
 
+;;;; Development and testbed checkouts: monk-dev
+
+(defconst monk-test-git-identity
+  '("GIT_AUTHOR_NAME=t" "GIT_AUTHOR_EMAIL=t@t" "GIT_COMMITTER_NAME=t" "GIT_COMMITTER_EMAIL=t@t")
+  "Environment that lets git commit in a fixture.")
+
+(defun monk-test-git (directory &rest args)
+  "Run git with ARGS in DIRECTORY; return trimmed output, signal on failure."
+  (let ((default-directory (file-name-as-directory directory))
+        (process-environment (append monk-test-git-identity process-environment)))
+    (with-temp-buffer
+      (let ((code (apply #'call-process "git" nil t nil args)))
+        (unless (eql 0 code)
+          (error "git %s in %s: %s" (string-join args " ") directory (buffer-string)))
+        (string-trim (buffer-string))))))
+
+(defun monk-test-dev-origin (dir)
+  "Make a bare origin under DIR with a `main' branch and one file.
+Return (ORIGIN . SEED): the bare repository and a working clone that
+pushes to it, to move the remote along."
+  (let ((origin (concat dir "origin.git"))
+        (seed (concat dir "seed")))
+    (make-directory seed t)
+    (monk-test-git seed "init" "-q" "-b" "main")
+    (with-temp-file (concat seed "/f") (insert "1\n"))
+    (with-temp-file (concat seed "/g") (insert "g\n"))
+    (monk-test-git seed "add" "-A")
+    (monk-test-git seed "commit" "-q" "-m" "one")
+    (monk-test-git dir "init" "-q" "--bare" "-b" "main" origin)
+    (monk-test-git seed "remote" "add" "origin" origin)
+    (monk-test-git seed "push" "-q" "origin" "main")
+    (cons origin seed)))
+
+(defun monk-test-dev-advance (seed file text subject)
+  "Commit TEXT into FILE of SEED and push it: the remote moves."
+  (with-temp-file (concat seed "/" file) (insert text))
+  (monk-test-git seed "add" "-A")
+  (monk-test-git seed "commit" "-q" "-m" subject)
+  (monk-test-git seed "push" "-q" "origin" "HEAD"))
+
+(ert-deftest monk-test-dev-checkouts-by-class ()
+  "A project's checkouts are picked by the machine's classes; bad entries fail the compile."
+  (require 'monk-dev)
+  (let* ((m (monk-test-machine))
+         (projects '(("efrit" "git@example.invalid:o/efrit.git"
+                      (development "~/src/efrit" "tzz/pr" :load-path "lisp")
+                      (testbed "~/source/efrit" "tzz/pr" :load-path ("lisp" "dev") :after ("make compile"))
+                      ((debian ubuntu) "~/other/efrit" "main" :pull nil :push nil))
+                     ("all" "https://example.invalid/all.git"
+                      (t "~/all" "main" :worktree-of "~/all-main")))))
+    (oset m classes '(testbed ubuntu))
+    (let ((checkouts (monk-dev-checkouts projects m)))
+      (should (equal '("~/source/efrit" "~/other/efrit" "~/all") (mapcar (lambda (c) (plist-get c :path)) checkouts)))
+      (should (equal '("lisp" "dev") (plist-get (car checkouts) :load-path)))
+      (should (equal '("make compile") (plist-get (car checkouts) :after)))
+      (should (plist-get (car checkouts) :pull))
+      (should (plist-get (car checkouts) :push))
+      (should-not (plist-get (nth 1 checkouts) :pull))
+      (should-not (plist-get (nth 1 checkouts) :push))
+      (should (equal "~/all-main" (plist-get (nth 2 checkouts) :worktree-of)))
+      (should (equal "efrit" (plist-get (car checkouts) :project))))
+    (oset m classes '(development))
+    (should (equal '("~/src/efrit" "~/all")
+                   (mapcar (lambda (c) (plist-get c :path)) (monk-dev-checkouts projects m))))
+    (should (equal '("lisp") (plist-get (car (monk-dev-checkouts projects m)) :load-path)))
+    ;; malformed: no branch, odd plist, unknown key, bad project
+    (should-error (monk-dev-checkouts '(("x" "u" (t "~/x"))) m) :type 'monk-policy-error)
+    (should-error (monk-dev-checkouts '(("x" "u" (t "~/x" "main" :after))) m) :type 'monk-policy-error)
+    (should-error (monk-dev-checkouts '(("x" "u" (t "~/x" "main" :nope 1))) m) :type 'monk-policy-error)
+    (should-error (monk-dev-checkouts '(("x")) m) :type 'monk-policy-error)))
+
+(ert-deftest monk-test-checkout-clone-pull-rebase-skip ()
+  "A checkout clones and runs :after, fast-forwards, rebases local commits,
+and is skipped with the reason when the tree is dirty, when a rebase
+conflicts, and when another branch is checked out."
+  (skip-unless (executable-find "git"))
+  (require 'monk-dev)
+  (monk-test-with-tmpdir dir
+    (pcase-let* ((`(,origin . ,seed) (monk-test-dev-origin dir))
+                 (clone (concat dir "clone"))
+                 ;; outside the checkout: a marker inside would be an untracked file
+                 (marker (concat dir "built"))
+                 (process-environment (append monk-test-git-identity process-environment))
+                 (policy (lambda (_m)
+                           (monk-checkout clone origin :branch "main" :project "p"
+                                          :after (list (format "echo built >> %s" (shell-quote-argument marker)))))))
+      ;; clone, then :after
+      (let ((run (monk-test-converge policy)))
+        (should (eq 'repaired (monk-test-status run clone)))
+        (should (string-match-p "\\`cloned, ran `echo built" (monk-result-comment (monk-test-result run clone))))
+        (should (file-exists-p marker)))
+      (should (eq 'kept (monk-test-status (monk-test-converge policy) clone)))
+      ;; the remote moves: fast-forward, :after again
+      (monk-test-dev-advance seed "g" "g2\n" "two")
+      (let ((run (monk-test-converge policy)))
+        (should (eq 'repaired (monk-test-status run clone)))
+        (should (string-match-p "\\`fast-forwarded to [0-9a-f]\\{8\\} (two), ran `echo" (monk-result-comment (monk-test-result run clone))))
+        (should (equal "g2\n" (with-temp-buffer (insert-file-contents (concat clone "/g")) (buffer-string)))))
+      (should (= 2 (length (split-string (with-temp-buffer (insert-file-contents marker) (buffer-string)) "\n" t))))
+      ;; a local commit and a remote move: rebase, both commits kept, tree clean
+      (with-temp-file (concat clone "/local") (insert "mine\n"))
+      (monk-test-git clone "add" "local")
+      (monk-test-git clone "commit" "-q" "-m" "local work")
+      (monk-test-dev-advance seed "g" "g3\n" "three")
+      (let ((run (monk-test-converge policy)))
+        (should (eq 'repaired (monk-test-status run clone)))
+        (should (string-match-p "\\`rebased 1 local commit onto [0-9a-f]\\{8\\} (three)" (monk-result-comment (monk-test-result run clone))))
+        (should (equal '("local work" "three" "two" "one")
+                       (split-string (monk-test-git clone "log" "--format=%s") "\n")))
+        (should (string-empty-p (monk-test-git clone "status" "--porcelain")))
+        (should (equal "1" (monk-test-git clone "rev-list" "--count" "origin/main..HEAD"))))
+      ;; dirty tree and a remote move: skipped, nothing touched
+      (with-temp-file (concat clone "/g") (insert "edited\n"))
+      (monk-test-dev-advance seed "f" "4\n" "four")
+      (let* ((head (monk-test-git clone "rev-parse" "HEAD"))
+             (run (monk-test-converge policy))
+             (result (monk-test-result run clone)))
+        (should (eq 'skipped (monk-result-status result)))
+        (should (equal "1 uncommitted: g; not updated" (monk-result-comment result)))
+        (should (equal head (monk-test-git clone "rev-parse" "HEAD")))
+        (should (equal "edited\n" (with-temp-buffer (insert-file-contents (concat clone "/g")) (buffer-string))))
+        ;; the plan said what would happen and why not
+        (should (plist-get (monk-result-changes result) :behind))
+        (should (equal '("g") (plist-get (monk-result-changes result) :dirty))))
+      (monk-test-git clone "checkout" "-q" "--" "g")
+      ;; a local commit that conflicts with the remote: rebase aborted, tree as it was
+      (with-temp-file (concat clone "/f") (insert "conflict\n"))
+      (monk-test-git clone "commit" "-q" "-am" "local f")
+      (let* ((head (monk-test-git clone "rev-parse" "HEAD"))
+             (run (monk-test-converge policy))
+             (result (monk-test-result run clone)))
+        (should (eq 'skipped (monk-result-status result)))
+        (should (equal "rebase onto origin/main conflicts in f; left as it was" (monk-result-comment result)))
+        (should (equal head (monk-test-git clone "rev-parse" "HEAD")))
+        (should (string-empty-p (monk-test-git clone "status" "--porcelain")))
+        (should-not (file-exists-p (concat clone "/.git/rebase-merge"))))
+      ;; the run is still a success: a skip is not a failure
+      (should (zerop (monk-run-count (monk-test-converge policy) monk-status-failed)))
+      ;; another branch checked out: left there
+      (monk-test-git clone "checkout" "-q" "-b" "feature")
+      (let ((result (monk-test-result (monk-test-converge policy) clone)))
+        (should (eq 'skipped (monk-result-status result)))
+        (should (equal "on feature, not main; left alone" (monk-result-comment result))))
+      (monk-test-git clone "checkout" "-q" "main")
+      ;; :pull nil: behind, and kept
+      (monk-test-git clone "reset" "-q" "--hard" "origin/main")
+      (monk-test-dev-advance seed "g" "g5\n" "five")
+      (let ((run (monk-test-converge (lambda (_m) (monk-checkout clone origin :branch "main" :pull nil)))))
+        (should (eq 'kept (monk-test-status run clone)))))))
+
+(ert-deftest monk-test-checkout-worktree ()
+  "A checkout with :worktree-of is made by `git worktree add' from the main one,
+after it, on a branch the remote has; a conflict-free branch of its own."
+  (skip-unless (executable-find "git"))
+  (require 'monk-dev)
+  (monk-test-with-tmpdir dir
+    (pcase-let* ((`(,origin . ,seed) (monk-test-dev-origin dir))
+                 (main (concat dir "main"))
+                 (topic (concat dir "topic"))
+                 (process-environment (append monk-test-git-identity process-environment)))
+      (monk-test-git seed "checkout" "-q" "-b" "topic")
+      (monk-test-dev-advance seed "t" "topic\n" "topic work")
+      ;; the worktree is listed first: the requisite orders it after the main checkout
+      (let* ((run (monk-test-converge
+                   (lambda (m)
+                     (monk-dev-resources
+                      `(("p" ,origin
+                         (t ,topic "topic" :worktree-of ,main :after ("touch built"))
+                         (t ,main "main")))
+                      m))))
+             (result (monk-test-result run topic)))
+        (should (eq 'repaired (monk-test-status run main)))
+        (should (eq 'repaired (monk-result-status result)))
+        (should (equal (format "worktree of %s on topic, ran `touch built'" main) (monk-result-comment result)))
+        (should (file-exists-p (concat topic "/t")))
+        (should (file-exists-p (concat topic "/built")))
+        (should (equal "topic" (monk-test-git topic "rev-parse" "--abbrev-ref" "HEAD")))
+        (should (string-match-p (regexp-quote topic) (monk-test-git main "worktree" "list"))))
+      ;; next run: both kept; the remote moves on topic: the worktree fast-forwards
+      (monk-test-dev-advance seed "t" "topic2\n" "topic more")
+      (let ((run (monk-test-converge
+                  (lambda (m)
+                    (monk-dev-resources `(("p" ,origin (t ,topic "topic" :worktree-of ,main) (t ,main "main"))) m)))))
+        (should (eq 'kept (monk-test-status run main)))
+        (should (eq 'repaired (monk-test-status run topic)))
+        (should (string-prefix-p "fast-forwarded to" (monk-result-comment (monk-test-result run topic))))))))
+
+(ert-deftest monk-test-dev-status-summary-diff-push ()
+  "The status reads every checkout at once; the summary marks UNCOMMITTED and
+lists the commits a push sends and where; the push sends what is ahead and
+clean to push, refuses what is behind, and names what it left."
+  (skip-unless (executable-find "git"))
+  (require 'monk-dev)
+  (monk-test-with-tmpdir dir
+    (pcase-let* ((`(,origin . ,seed) (monk-test-dev-origin dir))
+                 (dev (concat dir "dev"))
+                 (stale (concat dir "stale"))
+                 (frozen (concat dir "frozen"))
+                 (missing (concat dir "missing"))
+                 (clean (concat dir "clean"))
+                 (quiet (concat dir "quiet"))
+                 (process-environment (append monk-test-git-identity process-environment))
+                 (m (monk-test-machine))
+                 (resources (monk-compile m (lambda (_m)
+                                              (monk-checkout dev origin :branch "main" :project "dev")
+                                              (monk-checkout stale origin :branch "main" :project "stale")
+                                              (monk-checkout frozen origin :branch "main" :project "frozen" :push nil)
+                                              (monk-checkout missing origin :branch "main" :project "missing")
+                                              (monk-checkout clean origin :branch "main" :project "clean")
+                                              (monk-checkout quiet origin :branch "main" :project "quiet")))))
+      (dolist (clone (list dev stale frozen))
+        (monk-test-git dir "clone" "-q" origin clone))
+      ;; dev: two local commits, one modified file, one untracked
+      (with-temp-file (concat dev "/a") (insert "a\n"))
+      (monk-test-git dev "add" "a")
+      (monk-test-git dev "commit" "-q" "-m" "add a")
+      (with-temp-file (concat dev "/b") (insert "b\n"))
+      (monk-test-git dev "add" "b")
+      (monk-test-git dev "commit" "-q" "-m" "add b")
+      (with-temp-file (concat dev "/f") (insert "changed\n"))
+      (with-temp-file (concat dev "/new") (insert "new\n"))
+      ;; stale: one local commit, and the remote moved: behind
+      (with-temp-file (concat stale "/s") (insert "s\n"))
+      (monk-test-git stale "add" "s")
+      (monk-test-git stale "commit" "-q" "-m" "stale work")
+      (monk-test-dev-advance seed "g" "g2\n" "two")
+      ;; frozen: a commit, but :push nil
+      (with-temp-file (concat frozen "/z") (insert "z\n"))
+      (monk-test-git frozen "add" "z")
+      (monk-test-git frozen "commit" "-q" "-m" "frozen work")
+      ;; clean and quiet: cloned after the remote moved, nothing to say
+      (dolist (clone (list clean quiet))
+        (monk-test-git dir "clone" "-q" origin clone))
+      (let* ((states (monk-dev-status m resources t))
+             (by (lambda (name) (seq-find (lambda (s) (equal name (oref (monk-dev-state-resource s) project))) states))))
+        (should (= 6 (length states)))
+        (should (monk-dev-state-quiet-p (funcall by "clean")))
+        (should-not (monk-dev-state-quiet-p (funcall by "dev")))
+        (let ((s (funcall by "dev")))
+          (should (monk-dev-state-present s))
+          (should (equal "main" (monk-dev-state-current s)))
+          (should (equal "origin/main" (monk-dev-state-upstream s)))
+          (should (equal origin (monk-dev-state-url s)))
+          (should (= 2 (monk-dev-state-ahead s)))
+          (should (= 1 (monk-dev-state-behind s)))
+          (should (equal '("f") (monk-dev-state-dirty s)))
+          (should (equal '("new") (monk-dev-state-untracked s)))
+          (should (equal '("add b" "add a") (mapcar (lambda (c) (substring c (1+ (string-search " " c)))) (monk-dev-state-commits s))))
+          (should (string-match-p "behind" (monk-dev-state-pushable-p s))))
+        (should (equal "push off for this checkout" (monk-dev-state-pushable-p (funcall by "frozen"))))
+        (should (equal "no checkout" (monk-dev-state-pushable-p (funcall by "missing"))))
+        (should-not (monk-dev-state-present (funcall by "missing")))
+        ;; the summary
+        (let ((text (monk-dev-summary-text states)))
+          (should (string-match-p (format "^dev +  %s  main → %s main  ahead 2, behind 1$" (regexp-quote dev) (regexp-quote origin)) text))
+          (should (string-match-p "^    [0-9a-f]+ add b$" text))
+          (should (string-match-p "^    UNCOMMITTED 2: f, new (untracked)$" text))
+          (should (string-match-p "^frozen +.*  ahead 1, behind 1$" text))
+          (should (string-match-p "^missing +.*  no checkout yet$" text))
+          ;; the ones with nothing to say share the last line
+          (should (string-match-p "\\(?:^\\|\\n\\)up to date: clean quiet\\'" text))
+          (should-not (string-match-p "^clean " text))
+          ;; the first line of a block carries its state; the shared line none
+          (let ((lines (monk-dev-summary-lines states)))
+            (should (eq (funcall by "dev") (alist-get 'state (car lines))))
+            (should-not (alist-get 'state (car (last lines))))))
+        ;; the diff carries the patches of the commits and the uncommitted change
+        (let ((diff (monk-dev-diff-text m states)))
+          (should (string-match-p "^==== dev " diff))
+          (should (string-match-p "^---- 2 commit(s) not on origin/main$" diff))
+          (should (string-match-p "^commit [0-9a-f]+ add a$" diff))
+          (should (string-match-p "^---- UNCOMMITTED 1: f$" diff))
+          (should (string-match-p "^\\+changed$" diff))
+          (should (string-match-p "^---- untracked 1: new$" diff))
+          (should (string-match-p "^==== missing .*\nno checkout$" diff)))
+        ;; the push: dev is behind, so nothing goes; after a rebase it does
+        (let ((results (monk-dev-push m states)))
+          (should (equal '(skipped skipped skipped skipped skipped skipped) (mapcar #'cadr results))))
+        (monk-test-git dev "stash" "-q" "-u")
+        (monk-test-git dev "rebase" "-q" "origin/main")
+        (monk-test-git dev "stash" "pop" "-q")
+        (let* ((states (monk-dev-status m resources))
+               (results (monk-dev-push m states))
+               (dev-result (seq-find (lambda (r) (equal "dev" (oref (monk-dev-state-resource (car r)) project))) results)))
+          (should (eq 'pushed (nth 1 dev-result)))
+          (should (string-match-p (format "\\`pushed 2 to %s main; UNCOMMITTED 2 left behind: f, new\\'" (regexp-quote origin))
+                                  (nth 2 dev-result)))
+          (should (equal (monk-test-git dev "rev-parse" "HEAD") (monk-test-git origin "rev-parse" "main")))
+          (should (equal '(pushed skipped skipped skipped skipped skipped) (mapcar #'cadr results)))
+          (should (string-match-p "behind origin/main by 1; pull first"
+                                  (nth 2 (seq-find (lambda (r) (eq 'skipped (nth 1 r))) results))))
+          ;; the lines name the project and the verdict
+          (should (string-match-p "\\`dev  pushed: pushed 2"
+                                  (mapconcat #'cdr (car (monk-dev-push-lines results)) ""))))))))
+
+(ert-deftest monk-test-dev-keys-on-the-terminal-and-in-monk ()
+  "The agent's d prints the summary, P pushes; d in *monk* opens *monk-dev* for
+the machine at point, where D fills the diff buffer and P pushes after a yes."
+  (skip-unless (executable-find "git"))
+  (require 'monk-dev) (require 'monk-agent) (require 'monk-ui)
+  (monk-test-with-tmpdir dir
+    (pcase-let* ((`(,origin . ,_seed) (monk-test-dev-origin dir))
+                 (dev (concat dir "dev"))
+                 (process-environment (append monk-test-git-identity process-environment))
+                 (m (monk-test-machine))
+                 (policy (lambda (_m) (monk-checkout dev origin :branch "main" :project "dev")))
+                 (printed nil)
+                 (monk-agent--policy policy)
+                 (monk-agent--machine m)
+                 (monk-agent--converging nil)
+                 (monk-cli--utf8 nil) (monk-cli--tty nil)
+                 (monk-cli--keys-bindings (monk-dev-agent-key-bindings)))
+      (monk-test-git dir "clone" "-q" origin dev)
+      (with-temp-file (concat dev "/a") (insert "a\n"))
+      (monk-test-git dev "add" "a")
+      (monk-test-git dev "commit" "-q" "-m" "add a")
+      (with-temp-file (concat dev "/g") (insert "edited\n"))
+      (cl-letf (((symbol-function 'monk-cli-print-line) (lambda (text) (push text printed))))
+        ;; d: the summary, uncommitted marked
+        (monk-cli--keys-filter nil "d")
+        (should (seq-find (lambda (l) (string-match-p "\\`dev  .*  main → .* main  ahead 1\\'" l)) printed))
+        (should (seq-find (lambda (l) (string-match-p "\\`    UNCOMMITTED 1: g\\'" l)) printed))
+        ;; during a run the keys queue, once each, and the run's end serves them
+        (setq printed nil)
+        (let ((monk-agent--queued-key-actions nil))
+          (let ((monk-agent--converging t))
+            (monk-cli--keys-filter nil "PP")
+            (should (equal '(?P) (mapcar #'car monk-agent--queued-key-actions)))
+            (should (equal 2 (seq-count (lambda (l) (string-match-p "`P': push queued after this run" l)) printed)))
+            (monk-agent--serve-queued-key-actions)
+            (should (= 2 (length printed))))
+          (monk-agent--serve-queued-key-actions)
+          (should-not monk-agent--queued-key-actions))
+        ;; P: pushed, the uncommitted file named
+        (should (seq-find (lambda (l) (string-match-p "\\`dev  pushed: pushed 1 to .* main; UNCOMMITTED 1 left behind: g\\'" l)) printed))
+        (should (equal (monk-test-git dev "rev-parse" "HEAD") (monk-test-git origin "rev-parse" "main")))
+        ;; a policy without checkouts says so
+        (setq printed nil)
+        (let ((monk-agent--policy #'ignore))
+          (monk-cli--keys-filter nil "d")
+          (should (equal '("monk-dev: the policy has no checkouts for this machine") printed))))
+      ;; *monk*: d on the machine row opens the checkouts of this run's policy
+      (with-temp-file (concat dev "/b") (insert "b\n"))
+      (monk-test-git dev "add" "b")
+      (monk-test-git dev "commit" "-q" "-m" "add b")
+      (let ((run (monk-plan m policy))
+            (monk-ui-style 'text)
+            (monk-log-level nil))
+        (cl-letf (((symbol-function 'pop-to-buffer) (lambda (buffer &rest _) (set-buffer buffer)))
+                  ((symbol-function 'yes-or-no-p) (lambda (_prompt) t)))
+          (with-temp-buffer
+            (monk-ui-mode)
+            (setq monk-ui--run run)
+            (monk-ui-refresh)
+            (goto-char (point-min))
+            (monk-ui-next-machine)
+            (should (equal "testbox" (monk-ui-machine-at-point)))
+            (monk-ui-dev)
+            (should (equal monk-dev-buffer-name (buffer-name)))
+            (should (derived-mode-p 'monk-dev-mode))
+            (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+              (should (string-match-p "^Checkouts on testbox" text))
+              (should (string-match-p "^dev  .*  ahead 1$" text))
+              (should (string-match-p "^    UNCOMMITTED 1: g$" text)))
+            ;; the uncommitted line wears the dirty face; the project its own
+            (goto-char (point-min))
+            (search-forward "UNCOMMITTED")
+            (should (eq 'monk-dev-dirty (get-text-property (match-beginning 0) 'face)))
+            (should (monk-dev-state-at-point))
+            (goto-char (point-min))
+            (re-search-forward "^dev ")
+            (should (eq 'monk-dev-project (get-text-property (match-beginning 0) 'face)))
+            ;; D: the diff buffer
+            (monk-dev-show-diff)
+            (should (equal monk-dev-diff-buffer-name (buffer-name)))
+            (should (derived-mode-p 'diff-mode))
+            (should (string-match-p "^\\+edited$" (buffer-string)))
+            (should (string-match-p "^commit [0-9a-f]+ add b$" (buffer-string)))
+            ;; P: pushed after the yes; the result lines are under the table
+            (set-buffer monk-dev-buffer-name)
+            (monk-dev-push-command)
+            (should (equal (monk-test-git dev "rev-parse" "HEAD") (monk-test-git origin "rev-parse" "main")))
+            (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+              (should (string-match-p "^dev  .*  up to date$" text))
+              (should (string-match-p "^dev  pushed: pushed 1 to " text)))
+            (kill-buffer monk-dev-diff-buffer-name)
+            (kill-buffer monk-dev-buffer-name)))))))
+
+(ert-deftest monk-test-checkout-fork-pulls-upstream-pushes-origin ()
+  "A branch configured to pull from `upstream' and push to `origin' (a fork)
+is rebased onto upstream by the converge, counted behind against upstream
+and ahead against origin, and pushed to origin."
+  (skip-unless (executable-find "git"))
+  (require 'monk-dev)
+  (monk-test-with-tmpdir dir
+    (pcase-let* ((`(,upstream . ,seed) (monk-test-dev-origin dir))
+                 (fork (concat dir "fork.git"))
+                 (dev (concat dir "dev"))
+                 (process-environment (append monk-test-git-identity process-environment))
+                 (m (monk-test-machine))
+                 (policy (lambda (_m) (monk-checkout dev fork :branch "main" :project "fork"))))
+      ;; the fork is a copy of upstream; the dev clone comes from the fork,
+      ;; adds upstream, and pulls master from there, pushing to the fork
+      (monk-test-git dir "clone" "-q" "--bare" upstream fork)
+      (monk-test-git dir "clone" "-q" fork dev)
+      (monk-test-git dev "remote" "add" "upstream" upstream)
+      (monk-test-git dev "fetch" "-q" "upstream")
+      (monk-test-git dev "branch" "--set-upstream-to=upstream/main" "main")
+      (monk-test-git dev "config" "remote.pushDefault" "origin")
+      ;; upstream moves, the dev has a local commit: rebased onto upstream
+      (monk-test-dev-advance seed "g" "g2\n" "upstream two")
+      (with-temp-file (concat dev "/mine") (insert "mine\n"))
+      (monk-test-git dev "add" "mine")
+      (monk-test-git dev "commit" "-q" "-m" "my fix")
+      (let* ((run (monk-test-converge policy))
+             (result (monk-test-result run dev)))
+        (should (eq 'repaired (monk-result-status result)))
+        (should (string-match-p "\\`rebased 1 local commit onto [0-9a-f]\\{8\\} (upstream two)\\'" (monk-result-comment result)))
+        (should (equal '("my fix" "upstream two" "one") (split-string (monk-test-git dev "log" "--format=%s") "\n"))))
+      ;; status: not behind upstream, two ahead of the fork (upstream's commit and mine)
+      (let* ((resources (monk-compile m policy))
+             (state (car (monk-dev-status m resources))))
+        (should (equal "upstream/main" (monk-dev-state-upstream state)))
+        (should (equal "origin/main" (monk-dev-state-push-ref state)))
+        (should (equal fork (monk-dev-state-url state)))
+        (should (= 0 (monk-dev-state-behind state)))
+        (should (= 2 (monk-dev-state-ahead state)))
+        (should (string-match-p (format "  main → %s main  ahead 2$" (regexp-quote fork))
+                                (monk-dev-summary-text (list state))))
+        ;; the push goes to the fork, not to upstream
+        (let ((result (car (monk-dev-push m (list state)))))
+          (should (eq 'pushed (nth 1 result)))
+          (should (string-match-p (format "\\`pushed 2 to %s main\\'" (regexp-quote fork)) (nth 2 result))))
+        (should (equal (monk-test-git dev "rev-parse" "HEAD") (monk-test-git fork "rev-parse" "main")))
+        (should-not (equal (monk-test-git dev "rev-parse" "HEAD") (monk-test-git upstream "rev-parse" "main")))))))
+
+(ert-deftest monk-test-dev-load-path-file ()
+  "The load-path file lists (PROJECT . DIRECTORY) for every :load-path, home
+expanded, in order, and does not change between runs."
+  (require 'monk-dev)
+  (monk-test-with-tmpdir dir
+    (let* ((file (concat dir "monk/load-path.el"))
+           (m (monk-test-machine))
+           (policy (lambda (machine)
+                     (monk-dev-load-path-file
+                      machine
+                      (monk-dev-resources
+                       '(("efrit" "u" (t "~/source/efrit" "tzz/pr" :load-path "lisp"))
+                         ("nngmail" "u2" (t "~/source/nngmail" "main" :load-path ("" "dev")))
+                         ("plain" "u3" (t "~/source/plain" "main")))
+                       machine)
+                      file))))
+      (let ((run (monk-test-converge policy)))
+        (should (eq 'repaired (monk-test-status run file)))
+        (should (eq 'repaired (monk-test-status run (concat dir "monk")))))
+      (should (eq 'kept (monk-test-status (monk-test-converge policy) file)))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (should (string-match-p "lexical-binding: t" (buffer-string)))
+        (goto-char (point-min))
+        (search-forward "(defconst monk-dev-load-path")
+        (goto-char (match-beginning 0))
+        (let ((form (read (current-buffer))))
+          (should (equal '(("efrit" . "/home/tester/source/efrit/lisp")
+                           ("nngmail" . "/home/tester/source/nngmail")
+                           ("nngmail" . "/home/tester/source/nngmail/dev"))
+                         (cadr (nth 2 form)))))
+        ;; no feature: a monk- feature with no .el would trip monk-reload
+        (should-not (string-match-p "(provide " (buffer-string)))
+        ;; loading it puts the directories on load-path, first entry first
+        (let ((load-path (copy-sequence load-path)))
+          (eval-buffer)
+          (should (equal "/home/tester/source/efrit/lisp" (car load-path)))
+          (should (member "/home/tester/source/nngmail/dev" load-path))))
+      ;; the plist shows in a plan line
+      (should (string-match-p "2 uncommitted (a, b): skip"
+                              (monk-describe-changes '(:behind "0123456789abcdef" :dirty ("a" "b") :ahead 1))))
+      (should (string-match-p "rebase 1 local commit onto it"
+                              (monk-describe-changes '(:behind "0123456789abcdef" :ahead 1)))))))
+
 ;;;; Repository deploys: monk-repo-file and monk-repo-tree
 
 (defun monk-test-repo-seed (dir)
@@ -8939,6 +9419,8 @@ the loop, and no reader is started off a terminal or when the option is off."
          (monk-agent--converging nil) (monk-agent--converge-again nil)
          (monk-agent-terminal-keys t)
          (monk-cli--tty nil)
+         ;; the agent's own keys first; a loaded monk-dev would add its own
+         (monk-agent-key-binding-functions nil)
          (monk-log-level nil))
     (cl-letf (((symbol-function 'monk-agent--full-converge-1)
                (lambda (_policy timed) (push monk-agent--run-origin origins) (push timed converges)))
@@ -8980,6 +9462,20 @@ the loop, and no reader is started off a terminal or when the option is off."
              (monk-cli--keys-label monk-agent-keys-label))
         (should (equal "autopilot keys: `g' 🔄; `p' pending 📦; `U' upgrade; `q' 🛑 after; `?' help; `C-c' 🛑 now"
                        (monk-cli-keys-help))))
+      ;; a library's keys come after the agent's own and before q
+      (let ((monk-agent-key-binding-functions
+             (list (lambda () (list (list ?d #'ignore "push summary") (list ?P #'ignore "push"))))))
+        (should (equal '(?g ?p ?U ?d ?P ?q) (mapcar #'car (monk-agent-key-bindings))))
+        (let* ((monk-cli--utf8 nil)
+               (monk-cli--keys-bindings (monk-agent-key-bindings))
+               (monk-cli--keys-note (monk-agent-keys-note))
+               (monk-cli--keys-label monk-agent-keys-label))
+          (should (string-match-p "`U' upgrade; `d' push summary; `P' push; `q' stop after this run; "
+                                  (monk-cli-keys-help)))))
+      ;; monk-dev brings d, D and P when it is loaded
+      (progn (require 'monk-dev)
+             (let ((monk-agent-key-binding-functions (list #'monk-dev-agent-key-bindings)))
+               (should (equal '(?g ?p ?U ?d ?D ?P ?q) (mapcar #'car (monk-agent-key-bindings))))))
       ;; the start hands the label to the reader with the bindings and the note
       (let ((started nil) (monk-cli--tty t))
         (cl-letf (((symbol-function 'monk-cli-keys-start)
@@ -9402,7 +9898,7 @@ on the terminal, records an event per group, and converges after."
            (monk-agent-ledger-file (concat dir "events.ndjson"))
            (monk-agent--policy #'ignore) (monk-agent--running t)
            (monk-agent--converging nil) (monk-agent--converge-again nil)
-           (monk-agent--upgrade-queued nil)
+           (monk-agent--queued-key-actions nil)
            (monk-agent--subscribers nil)
            (group (monk-update-group-create
                    :machine m :label "brew" :entries '(("ffmpeg" . "7.1 -> 7.1.1") ("node"))
@@ -9411,29 +9907,47 @@ on the terminal, records an event per group, and converges after."
       (cl-letf (((symbol-function 'monk-cli-print-line) (lambda (text) (push (substring-no-properties text) printed)))
                 ((symbol-function 'monk-cli-run-on-terminal) (lambda (command) (push command ran) 0))
                 ((symbol-function 'monk-agent--full-converge-1) (lambda (&rest _) (cl-incf converges))))
-        ;; before any converge looked
+        ;; before any converge looked: p waits for the first that does,
+        ;; and stays queued past a run that did not look
         (monk-agent--key-updates)
-        (should (string-match-p "not checked yet" (car printed)))
-        (monk-agent--key-upgrade)
-        (should (string-match-p "nothing pending; the first converge asks" (car printed)))
+        (should (string-match-p "`p': pending updates queued for the first converge that looks" (car printed)))
+        (should (equal '(?p) (mapcar #'car monk-agent--queued-key-actions)))
+        (monk-agent--serve-queued-key-actions)
+        (should (equal '(?p) (mapcar #'car monk-agent--queued-key-actions)))
         (should-not ran)
-        ;; a snapshot: p lists it
+        ;; a snapshot: the queued p prints it, then p prints it at once
         (setq monk-agent--updates (cons (current-time) (list group)))
         (setq printed nil)
-        (monk-agent--key-updates)
+        (monk-agent--serve-queued-key-actions)
+        (should-not monk-agent--queued-key-actions)
         (should (= 2 (length printed)))
         (should (string-match-p "2 pending updates as of" (cadr printed)))
         (should (string-match-p "testbox  brew    2  ffmpeg 7.1 -> 7.1.1, node" (car printed)))
-        ;; U during a run: queued, served once the run is over
+        (setq printed nil)
+        (monk-agent--key-updates)
+        (should (= 2 (length printed)))
+        ;; U before a converge looked waits too; a snapshot with nothing
+        ;; pending says so at once
+        (let ((monk-agent--updates nil) (monk-agent--queued-key-actions nil))
+          (monk-agent--key-upgrade)
+          (should (string-match-p "`U': upgrade queued for the first converge that looks" (car printed)))
+          (should (equal '(?U) (mapcar #'car monk-agent--queued-key-actions))))
+        (let ((monk-agent--updates (list (current-time))))
+          (monk-agent--key-upgrade)
+          (should (string-match-p "`U': nothing pending\\'" (car printed))))
+        (should-not ran)
+        ;; U during a run: queued once, served once the run is over
         (let ((monk-agent--converging t))
           (monk-agent--key-upgrade)
-          (should monk-agent--upgrade-queued)
+          (monk-agent--key-upgrade)
+          (should (equal '(?U) (mapcar #'car monk-agent--queued-key-actions)))
+          (should (string-match-p "`U': upgrade queued after this run" (car printed)))
           (should-not ran)
-          (monk-agent--serve-queued-upgrade)
+          (monk-agent--serve-queued-key-actions)
           (should-not ran))
-        (monk-agent--serve-queued-upgrade)
+        (monk-agent--serve-queued-key-actions)
         (should (equal '("brew upgrade ffmpeg node") ran))
-        (should-not monk-agent--upgrade-queued)
+        (should-not monk-agent--queued-key-actions)
         (should-not monk-agent--updates)
         (should (= 1 converges))
         (should (seq-find (lambda (l) (string-match-p "testbox brew: done" l)) printed))
@@ -9449,7 +9963,8 @@ on the terminal, records an event per group, and converges after."
         ;; the idle note and the key list
         (setq monk-agent--updates (cons (current-time) (list group)))
         (should (string-match-p "updates: 2" (substring-no-properties (monk-agent--updates-note))))
-        (should (equal '(?g ?p ?U ?q) (mapcar #'car (monk-agent-key-bindings))))))))
+        (let ((monk-agent-key-binding-functions nil))
+          (should (equal '(?g ?p ?U ?q) (mapcar #'car (monk-agent-key-bindings)))))))))
 
 (provide 'monk-test)
 ;;; monk-test.el ends here
