@@ -298,8 +298,8 @@ looked.  A second press of CHAR while the first waits is one action."
           (unless (assq char monk-agent--queued-key-actions)
             (setq monk-agent--queued-key-actions
                   (append monk-agent--queued-key-actions (list (list char label function ready-p)))))
-          (monk-cli-print-line (format "%s `%c': %s queued %s"
-                                       (monk-cli--color "1" "monk-agent") char label
+          (monk-cli-print-line (format "%s `%s': %s queued %s"
+                                       (monk-cli--color "1" "monk-agent") (single-key-description char) label
                                        (if running "after this run" "for the first converge that looks"))))
       (funcall function))))
 
@@ -315,7 +315,8 @@ printed, not raised, as the key reader does."
         (setq monk-agent--queued-key-actions (delq next monk-agent--queued-key-actions))
         (condition-case err
             (funcall (nth 2 next))
-          (error (monk-cli-print-line (format "key `%c': %s" (car next) (error-message-string err)))))))))
+          (error (monk-cli-print-line (format "key `%s': %s" (single-key-description (car next))
+                                              (error-message-string err)))))))))
 
 (defun monk-agent--report (run &optional _verbose)
   "The agent's report function: record RUN, publish it, print the summary.

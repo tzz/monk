@@ -71,6 +71,8 @@
 (require 'monk)
 (require 'monk-system)
 (require 'monk-file)
+;; the emacsclient that reaches the user's session, as the upgrades use it
+(require 'monk-updates)
 
 (defgroup monk-dev nil
   "Development and testbed checkouts."
@@ -865,6 +867,30 @@ and names the uncommitted files a push left behind."
                   (list state 'skipped (monk-dev-state-pushable-p state))))
             states)))
 
+;;;; Opening a checkout in the session
+
+(defun monk-dev-first-unclean (states)
+  "Return the first of STATES with uncommitted or untracked files.
+Without one, the first with anything else to say: ahead, behind, a
+foreign branch.  Nil when every checkout is quiet."
+  (or (seq-find (lambda (s) (or (monk-dev-state-dirty s) (monk-dev-state-untracked s))) states)
+      (seq-find (lambda (s) (not (monk-dev-state-quiet-p s))) states)))
+
+(defun monk-dev-magit-form (directory)
+  "Return the Lisp, as text, that shows Magit on DIRECTORY and raises the frame."
+  (format "(progn (require 'magit) (magit-status %S) (select-frame-set-input-focus (selected-frame)) (buffer-name))"
+          directory))
+
+(defun monk-dev-open-in-session (machine state)
+  "Open the checkout of STATE on MACHINE in the Emacs session's Magit.
+Through `monk-updates-emacsclient-program', as the package upgrades
+reach the session.  Return the `monk-exec'."
+  (apply #'monk-exec machine monk-updates-emacsclient-program
+         (append monk-updates-emacsclient-arguments
+                 (list "--eval"
+                       (monk-dev-magit-form
+                        (monk-machine-expand machine (oref (monk-dev-state-resource state) name)))))))
+
 (defun monk-dev-push-lines (results)
   "Return RESULTS of `monk-dev-push' as lines of (KIND . TEXT) segments."
   (mapcar (lambda (result)
@@ -965,11 +991,31 @@ Nil, with a line, when the policy has none."
   "The P key: the push, after any run."
   (monk-agent-key-after-run ?P "push" #'monk-dev--push-now))
 
+(defun monk-dev-agent-key-magit ()
+  "The C-p key: the first checkout with uncommitted work, in the session's Magit.
+Reads the checkouts without a fetch and acts at once, during a run
+too: it only opens a buffer in the session."
+  (let* ((states (monk-dev--agent-states nil))
+         (state (and states (monk-dev-first-unclean states))))
+    (cond
+     ((null states))
+     ((null state)
+      (monk-cli-print-line "monk-dev: every checkout is clean; nothing to open"))
+     (t
+      (let ((exec (monk-dev-open-in-session (monk-dev--agent-machine) state))
+            (project (oref (monk-dev-state-resource state) project)))
+        (monk-cli-print-line
+         (if (monk-exec-ok-p exec)
+             (format "monk-dev: %s open in the session's Magit" project)
+           (format "monk-dev: %s: %s %s" project monk-updates-emacsclient-program
+                   (string-trim (monk-exec-output exec))))))))))
+
 (defun monk-dev-agent-key-bindings ()
-  "The agent's d, D and P, for `monk-agent-key-binding-functions'."
+  "The agent's d, D, P and C-p, for `monk-agent-key-binding-functions'."
   (list (list ?d #'monk-dev-agent-key-summary (monk-cli-text "📤 summary" "push summary"))
         (list ?D #'monk-dev-agent-key-diff (monk-cli-text "📤 diff" "push diff"))
-        (list ?P #'monk-dev-agent-key-push (monk-cli-text "📤 push" "push"))))
+        (list ?P #'monk-dev-agent-key-push (monk-cli-text "📤 push" "push"))
+        (list ?\C-p #'monk-dev-agent-key-magit "magit")))
 
 (add-hook 'monk-agent-key-binding-functions #'monk-dev-agent-key-bindings)
 
