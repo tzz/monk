@@ -705,33 +705,54 @@ there on a branch with an upstream, it is ahead and not behind."
 ;; with (state . STATE), which renderers skip and the buffer keeps as
 ;; a text property.  Checkouts with nothing to say share one line.
 
-(defun monk-dev-state-quiet-p (state)
-  "Return non-nil when STATE has nothing to report.
-Present, on its branch, level with where it pulls from and pushes to,
-nothing uncommitted or untracked."
+(defun monk-dev-state-level-p (state)
+  "Return non-nil when STATE's checkout is level with its remotes and clean.
+Present, nothing ahead or behind, nothing uncommitted or untracked.
+Which branch or repository it is on does not come into it; see
+`monk-dev-state-elsewhere'."
   (and (monk-dev-state-present state)
        (null (monk-dev-state-error state))
-       (equal (monk-dev-state-current state) (monk-dev-state-wanted state))
        (monk-dev-state-push-ref state)
        (zerop (monk-dev-state-ahead state))
        (zerop (monk-dev-state-behind state))
        (null (monk-dev-state-dirty state))
        (null (monk-dev-state-untracked state))))
 
+(defun monk-dev-state-quiet-p (state)
+  "Return non-nil when STATE has nothing to report.
+Level, and on the branch and repository its project line says."
+  (and (monk-dev-state-level-p state)
+       (null (monk-dev-state-elsewhere state))))
+
 (defun monk-dev-line-text (line)
   "Return LINE, a list of segments, as plain text; the state segment is skipped."
   (mapconcat #'cdr (seq-filter (lambda (segment) (stringp (cdr segment))) line) ""))
 
+(defun monk-dev-state-elsewhere (state)
+  "Return how STATE's checkout strays from its project line, or nil.
+A push that goes to another repository than the project's is a fork,
+named by its owner (`tzz fork'); another branch than the project's is
+named (`branch fix/x').  Both, comma-separated.  Nil when the checkout
+is where the project says, is missing, or could not be read."
+  (when (and (monk-dev-state-present state) (null (monk-dev-state-error state)))
+    (let* ((r (monk-dev-state-resource state))
+           (url (monk-dev-state-url state))
+           (parts nil))
+      (when (and url (not (monk-git-same-repository-p url (oref r repo))))
+        (push (format "%s fork" (or (nth 1 (monk-git-url-parts url)) (monk-dev-state-push-remote state))) parts))
+      (unless (equal (monk-dev-state-current state) (monk-dev-state-wanted state))
+        (push (format "branch %s" (monk-dev-state-current state)) parts))
+      (and parts (string-join (nreverse parts) ", ")))))
+
 (defun monk-dev--state-verdict (state)
-  "Return the (KIND . TEXT) segments that say where STATE stands."
-  (let ((wanted (monk-dev-state-wanted state))
-        (out nil))
+  "Return the (KIND . TEXT) segments that say where STATE stands.
+A foreign branch or repository is not in it: `monk-dev-summary-lines'
+says that on one line for every such checkout."
+  (let ((out nil))
     (cond
      ((not (monk-dev-state-present state)) (push '(behind . "no checkout yet") out))
      ((monk-dev-state-error state) (push (cons 'dirty (monk-dev-state-error state)) out))
      (t
-      (unless (equal (monk-dev-state-current state) wanted)
-        (push (cons 'behind (format "on %s, wants %s" (monk-dev-state-current state) wanted)) out))
       (when (> (monk-dev-state-ahead state) 0)
         (push (cons 'ahead (format "ahead %d" (monk-dev-state-ahead state))) out))
       (when (> (monk-dev-state-behind state) 0)
@@ -744,28 +765,34 @@ nothing uncommitted or untracked."
 
 (defun monk-dev-summary-lines (states)
   "Return the summary of STATES: a list of lines, each a list of (KIND . TEXT).
-One line per checkout with something to say gives the project, the
-path, the branch and where it goes, then the verdict.  A checkout
-ahead lists its commits, one per line.  Uncommitted and untracked
-files get a line that starts with `monk-dev-uncommitted-label'.  The
-checkouts with nothing to say (`monk-dev-state-quiet-p') share one
-last line, `up to date: NAME NAME...'."
-  (let* ((loud (seq-remove #'monk-dev-state-quiet-p states))
+One line per checkout that is not level (`monk-dev-state-level-p')
+gives the project, the path, the branch and where a push goes, then
+the verdict; the push branch is named only when it differs from the
+branch.  A checkout ahead lists its commits, one per line.
+Uncommitted and untracked files get a line that starts with
+`monk-dev-uncommitted-label'.  Then two shared lines, each when it
+has members: `on another branch or repo: NAME (tzz fork, branch x)'
+for the checkouts that stray from their project line
+(`monk-dev-state-elsewhere'), level or not; and `up to date: NAME
+NAME...' for the quiet ones."
+  (let* ((loud (seq-remove #'monk-dev-state-level-p states))
+         (elsewhere (seq-filter #'monk-dev-state-elsewhere states))
          (quiet (seq-filter #'monk-dev-state-quiet-p states))
          (width (apply #'max 0 (mapcar (lambda (s) (string-width (oref (monk-dev-state-resource s) project))) loud)))
          (lines nil))
     (dolist (state loud)
       (let* ((r (monk-dev-state-resource state))
              (verdict (monk-dev--state-verdict state))
+             (branch (or (monk-dev-state-current state) (monk-dev-state-wanted state)))
+             (push-branch (if (monk-dev-state-push-ref state)
+                              (string-join (cdr (split-string (monk-dev-state-push-ref state) "/")) "/")
+                            (monk-dev-state-wanted state)))
              (line (list (cons 'state state)
                          (cons 'project (format (format "%%-%ds" width) (oref r project)))
                          (cons 'path (concat "  " (oref r name)))
-                         (cons 'where (format "  %s → %s %s"
-                                              (or (monk-dev-state-current state) (monk-dev-state-wanted state))
+                         (cons 'where (format "  %s → %s%s" branch
                                               (or (monk-dev-state-url state) (oref r repo))
-                                              (if (monk-dev-state-push-ref state)
-                                                  (string-join (cdr (split-string (monk-dev-state-push-ref state) "/")) "/")
-                                                (monk-dev-state-wanted state))))
+                                              (if (equal push-branch branch) "" (concat " " push-branch))))
                          '(note . "  "))))
         (push (append line
                       (cl-loop for (kind . text) in verdict
@@ -783,6 +810,12 @@ last line, `up to date: NAME NAME...'."
                                            (mapcar (lambda (f) (concat f " (untracked)")) (monk-dev-state-untracked state)))
                                    ", ")))
                 lines))))
+    (when elsewhere
+      (push (list '(behind . "on another branch or repo: ")
+                  (cons 'note (mapconcat (lambda (s) (format "%s (%s)" (oref (monk-dev-state-resource s) project)
+                                                             (monk-dev-state-elsewhere s)))
+                                         elsewhere " ")))
+            lines))
     (when quiet
       (push (list '(ok . "up to date: ")
                   (cons 'note (mapconcat (lambda (s) (oref (monk-dev-state-resource s) project)) quiet " ")))
