@@ -1386,14 +1386,22 @@ clean to push, refuses what is behind, and names what it left."
       (with-temp-file (concat frozen "/z") (insert "z\n"))
       (monk-test-git frozen "add" "z")
       (monk-test-git frozen "commit" "-q" "-m" "frozen work")
-      ;; clean and quiet: cloned after the remote moved, nothing to say
+      ;; clean and quiet: cloned after the remote moved, nothing to say;
+      ;; quiet then moves to a branch of its own that still tracks main
       (dolist (clone (list clean quiet))
         (monk-test-git dir "clone" "-q" origin clone))
+      (monk-test-git quiet "checkout" "-q" "-b" "topic")
+      (monk-test-git quiet "branch" "--set-upstream-to=origin/main" "topic")
       (let* ((states (monk-dev-status m resources t))
              (by (lambda (name) (seq-find (lambda (s) (equal name (oref (monk-dev-state-resource s) project))) states))))
         (should (= 6 (length states)))
         (should (monk-dev-state-quiet-p (funcall by "clean")))
         (should-not (monk-dev-state-quiet-p (funcall by "dev")))
+        ;; quiet is level but on another branch: elsewhere, not quiet
+        (should (monk-dev-state-level-p (funcall by "quiet")))
+        (should-not (monk-dev-state-quiet-p (funcall by "quiet")))
+        (should (equal "branch topic" (monk-dev-state-elsewhere (funcall by "quiet"))))
+        (should-not (monk-dev-state-elsewhere (funcall by "dev")))
         (let ((s (funcall by "dev")))
           (should (monk-dev-state-present s))
           (should (equal "main" (monk-dev-state-current s)))
@@ -1410,14 +1418,16 @@ clean to push, refuses what is behind, and names what it left."
         (should-not (monk-dev-state-present (funcall by "missing")))
         ;; the summary
         (let ((text (monk-dev-summary-text states)))
-          (should (string-match-p (format "^dev +  %s  main → %s main  ahead 2, behind 1$" (regexp-quote dev) (regexp-quote origin)) text))
+          (should (string-match-p (format "^dev +  %s  main → %s  ahead 2, behind 1$" (regexp-quote dev) (regexp-quote origin)) text))
           (should (string-match-p "^    [0-9a-f]+ add b$" text))
           (should (string-match-p "^    UNCOMMITTED 2: f, new (untracked)$" text))
           (should (string-match-p "^frozen +.*  ahead 1, behind 1$" text))
           (should (string-match-p "^missing +.*  no checkout yet$" text))
-          ;; the ones with nothing to say share the last line
-          (should (string-match-p "\\(?:^\\|\\n\\)up to date: clean quiet\\'" text))
+          ;; the ones with nothing to say share the last line; the one on
+          ;; its own branch has the line before it and no block
+          (should (string-match-p "\\(?:^\\|\\n\\)on another branch or repo: quiet (branch topic)\nup to date: clean\\'" text))
           (should-not (string-match-p "^clean " text))
+          (should-not (string-match-p "^quiet " text))
           ;; the first line of a block carries its state; the shared line none
           (let ((lines (monk-dev-summary-lines states)))
             (should (eq (funcall by "dev") (alist-get 'state (car lines))))
@@ -1476,7 +1486,7 @@ the machine at point, where D fills the diff buffer and P pushes after a yes."
       (cl-letf (((symbol-function 'monk-cli-print-line) (lambda (text) (push text printed))))
         ;; d: the summary, uncommitted marked
         (monk-cli--keys-filter nil "d")
-        (should (seq-find (lambda (l) (string-match-p "\\`dev  .*  main → .* main  ahead 1\\'" l)) printed))
+        (should (seq-find (lambda (l) (string-match-p "\\`dev  .*  main → [^ ]+  ahead 1\\'" l)) printed))
         (should (seq-find (lambda (l) (string-match-p "\\`    UNCOMMITTED 1: g\\'" l)) printed))
         ;; during a run the keys queue, once each, and the run's end serves them
         (setq printed nil)
@@ -1578,7 +1588,8 @@ and ahead against origin, and pushed to origin."
                  (dev (concat dir "dev"))
                  (process-environment (append monk-test-git-identity process-environment))
                  (m (monk-test-machine))
-                 (policy (lambda (_m) (monk-checkout dev fork :branch "main" :project "fork"))))
+                 ;; the project names upstream; this checkout pushes to the fork
+                 (policy (lambda (_m) (monk-checkout dev upstream :branch "main" :project "fork"))))
       ;; the fork is a copy of upstream; the dev clone comes from the fork,
       ;; adds upstream, and pulls master from there, pushing to the fork
       (monk-test-git dir "clone" "-q" "--bare" upstream fork)
@@ -1605,7 +1616,11 @@ and ahead against origin, and pushed to origin."
         (should (equal fork (monk-dev-state-url state)))
         (should (= 0 (monk-dev-state-behind state)))
         (should (= 2 (monk-dev-state-ahead state)))
-        (should (string-match-p (format "  main → %s main  ahead 2$" (regexp-quote fork))
+        (should (string-match-p (format "  main → %s  ahead 2\n" (regexp-quote fork))
+                                (monk-dev-summary-text (list state))))
+        ;; a local path has no owner to name the fork by: the remote's name
+        (should (equal "origin fork" (monk-dev-state-elsewhere state)))
+        (should (string-match-p "\non another branch or repo: fork (origin fork)\\'"
                                 (monk-dev-summary-text (list state))))
         ;; the push goes to the fork, not to upstream
         (let ((result (car (monk-dev-push m (list state)))))
@@ -1695,6 +1710,11 @@ the first commit, whose `conf' says 1 and which lacks `bin/tool'."
   (should (equal '("gitlab.example" "group/sub" "proj") (monk-repo--parse-url "https://gitlab.example/group/sub/proj.git")))
   (should-not (monk-repo--parse-url "/srv/git/repo.git"))
   (should-not (monk-repo--parse-url "file:///srv/git/repo.git"))
+  ;; the same repository in two spellings; a different owner is not
+  (should (monk-git-same-repository-p "git@github.com:o/n.git" "https://github.com/O/n"))
+  (should-not (monk-git-same-repository-p "git@github.com:o/n.git" "git@github.com:p/n.git"))
+  (should (monk-git-same-repository-p "/srv/git/repo.git" "/srv/git/repo.git"))
+  (should-not (monk-git-same-repository-p "/srv/git/repo.git" "/srv/git/other.git"))
   (let ((monk-repo-prefer-api t))
     (should (eq 'github (monk-repo--api-flavor "git@github.com:o/n.git")))
     (should-not (monk-repo--api-flavor "https://git.example/o/n.git")))

@@ -230,6 +230,36 @@ https and git URLs carry their scheme's port; `user@host:path' and
   (delete-dups (append (cl-call-next-method)
                        (delq nil (list (monk-url-endpoint (oref r repo)))))))
 
+(defun monk-git-url-parts (url)
+  "Return (HOST OWNER NAME) for repository URL, or nil when it has no host.
+Understands https://HOST/OWNER/NAME[.git], git@HOST:OWNER/NAME[.git],
+and ssh://git@HOST/OWNER/NAME[.git].  Local paths and file:// URLs
+have no host."
+  (let ((case-fold-search nil))
+    (cond
+     ((string-match "\\`\\(?:https?\\|ssh\\|git\\)://\\(?:[^@/]+@\\)?\\([^/:]+\\)\\(?::[0-9]+\\)?/\\(.+?\\)\\(?:\\.git\\)?/?\\'" url)
+      (let ((host (match-string 1 url)) (path (match-string 2 url)))
+        (and (string-match "\\`\\(.+\\)/\\([^/]+\\)\\'" path)
+             (list host (match-string 1 path) (match-string 2 path)))))
+     ;; scp-like: HOST:PATH, where PATH does not start with a slash (that
+     ;; would be a URL scheme such as file:///, which has no host)
+     ((string-match "\\`\\(?:[^@/]+@\\)?\\([^/:]+\\):\\([^/].*?\\)\\(?:\\.git\\)?/?\\'" url)
+      (let ((host (match-string 1 url)) (path (match-string 2 url)))
+        (and (string-match "\\`\\(.+\\)/\\([^/]+\\)\\'" path)
+             (list host (match-string 1 path) (match-string 2 path)))))
+     (t nil))))
+
+(defun monk-git-same-repository-p (url other)
+  "Return non-nil when URL and OTHER name the same repository.
+The spelling may differ: https against ssh, with or without `.git',
+case in the host and the path.  Two URLs without a host compare as
+strings."
+  (let ((a (monk-git-url-parts url))
+        (b (monk-git-url-parts other)))
+    (if (and a b)
+        (equal (mapcar #'downcase a) (mapcar #'downcase b))
+      (equal url other))))
+
 (defun monk-git-checkout-p (full)
   "Return non-nil when FULL is a git checkout.
 A clone has a `.git' directory; a worktree has a `.git' file that

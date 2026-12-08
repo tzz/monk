@@ -111,22 +111,8 @@ fetched on demand."
 
 (defun monk-repo--parse-url (url)
   "Return (HOST OWNER NAME) for repository URL, or nil when it has no host.
-Understands https://HOST/OWNER/NAME[.git], git@HOST:OWNER/NAME[.git],
-and ssh://git@HOST/OWNER/NAME[.git].  Local paths and file:// URLs
-have no host."
-  (let ((case-fold-search nil))
-    (cond
-     ((string-match "\\`\\(?:https?\\|ssh\\|git\\)://\\(?:[^@/]+@\\)?\\([^/:]+\\)\\(?::[0-9]+\\)?/\\(.+?\\)\\(?:\\.git\\)?/?\\'" url)
-      (let ((host (match-string 1 url)) (path (match-string 2 url)))
-        (and (string-match "\\`\\(.+\\)/\\([^/]+\\)\\'" path)
-             (list host (match-string 1 path) (match-string 2 path)))))
-     ;; scp-like: HOST:PATH, where PATH does not start with a slash (that
-     ;; would be a URL scheme such as file:///, which has no host)
-     ((string-match "\\`\\(?:[^@/]+@\\)?\\([^/:]+\\):\\([^/].*?\\)\\(?:\\.git\\)?/?\\'" url)
-      (let ((host (match-string 1 url)) (path (match-string 2 url)))
-        (and (string-match "\\`\\(.+\\)/\\([^/]+\\)\\'" path)
-             (list host (match-string 1 path) (match-string 2 path)))))
-     (t nil))))
+`monk-git-url-parts', kept under the name this library's callers use."
+  (monk-git-url-parts url))
 
 (defun monk-repo--api-flavor (url)
   "Return the API flavor for URL, or nil when it goes through a mirror."

@@ -819,7 +819,7 @@ so `~' in the policy lands there."
                  (format "skip comment: %S" (monk-result-comment (car (monk-run-results skipped)))))
            (cons (equal "edited\n" (with-temp-buffer (insert-file-contents (concat checkout "/f")) (buffer-string)))
                  "the dirty file was touched")
-           (cons (seq-some (lambda (l) (string-match-p "\\`drive-project  .*  main → .* main  ahead 1, behind 1\\'" l)) printed)
+           (cons (seq-some (lambda (l) (string-match-p "\\`drive-project  .*  main → [^ ]+  ahead 1, behind 1\\'" l)) printed)
                  (format "d summary: %S" printed))
            (cons (seq-some (lambda (l) (string-match-p "\\`    UNCOMMITTED 1: f\\'" l)) printed)
                  (format "d uncommitted: %S" printed))))))))
