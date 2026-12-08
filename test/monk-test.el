@@ -1496,7 +1496,29 @@ the machine at point, where D fills the diff buffer and P pushes after a yes."
         (setq printed nil)
         (let ((monk-agent--policy #'ignore))
           (monk-cli--keys-filter nil "d")
-          (should (equal '("monk-dev: the policy has no checkouts for this machine") printed))))
+          (should (equal '("monk-dev: the policy has no checkouts for this machine") printed)))
+        ;; C-p: the first checkout with uncommitted work goes to the
+        ;; session's Magit through emacsclient; g is still modified
+        (setq printed nil)
+        (let ((calls nil))
+          (cl-letf (((symbol-function 'monk-exec)
+                     (lambda (_m program &rest args)
+                       (if (equal program monk-updates-emacsclient-program)
+                           (progn (push args calls) (monk-exec-create :exit-code 0 :output "\"magit: dev\""))
+                         (monk-exec-create :exit-code 0 :output "")))))
+            (monk-cli--keys-filter nil "\C-p")
+            (should (= 1 (length calls)))
+            (should (equal "--eval" (car (car calls))))
+            (should (string-match-p (format "(magit-status %S)" (expand-file-name dev)) (cadr (car calls))))
+            (should (equal '("monk-dev: dev open in the session's Magit") printed))))
+        ;; every checkout quiet: nothing to open
+        (setq printed nil)
+        (monk-test-git dev "stash" "-q")
+        (unwind-protect
+            (progn
+              (monk-cli--keys-filter nil "\C-p")
+              (should (equal '("monk-dev: every checkout is clean; nothing to open") printed)))
+          (monk-test-git dev "stash" "pop" "-q")))
       ;; *monk*: d on the machine row opens the checkouts of this run's policy
       (with-temp-file (concat dev "/b") (insert "b\n"))
       (monk-test-git dev "add" "b")
@@ -9454,13 +9476,20 @@ the loop, and no reader is started off a terminal or when the option is off."
              (monk-cli--keys-bindings (monk-agent-key-bindings))
              (monk-cli--keys-note (monk-agent-keys-note))
              (monk-cli--keys-label monk-agent-keys-label))
-        (should (equal "autopilot keys: `g' converge now; `p' pending updates; `U' upgrade; `q' stop after this run; `?' help; `C-c' interrupts now"
-                       (monk-cli-keys-help))))
+        ;; the words do not fit 80 columns: the line breaks before an
+        ;; item, the rest indented under the first key
+        (should (equal (concat "autopilot keys: `g' converge now; `p' pending updates; `U' upgrade\n"
+                               "                `q' stop after this run; `?' help; `C-c' interrupts now")
+                       (monk-cli-keys-help)))
+        (should (seq-every-p (lambda (l) (<= (string-width l) monk-cli-keys-help-width))
+                             (monk-cli-keys-help-lines))))
       (let* ((monk-cli--utf8 t)
              (monk-cli--keys-bindings (monk-agent-key-bindings))
              (monk-cli--keys-note (monk-agent-keys-note))
              (monk-cli--keys-label monk-agent-keys-label))
-        (should (equal "autopilot keys: `g' 🔄; `p' pending 📦; `U' upgrade; `q' 🛑 after; `?' help; `C-c' 🛑 now"
+        ;; glyphs are two columns wide: 85 in all, so the note moves down
+        (should (equal (concat "autopilot keys: `g' 🔄; `p' pending 📦; `U' upgrade; `q' 🛑 after; `?' help\n"
+                               "                `C-c' 🛑 now")
                        (monk-cli-keys-help))))
       ;; a library's keys come after the agent's own and before q
       (let ((monk-agent-key-binding-functions
@@ -9470,12 +9499,20 @@ the loop, and no reader is started off a terminal or when the option is off."
                (monk-cli--keys-bindings (monk-agent-key-bindings))
                (monk-cli--keys-note (monk-agent-keys-note))
                (monk-cli--keys-label monk-agent-keys-label))
-          (should (string-match-p "`U' upgrade; `d' push summary; `P' push; `q' stop after this run; "
+          (should (string-match-p "`U' upgrade\n +`d' push summary; `P' push; `q' stop after this run; "
                                   (monk-cli-keys-help)))))
-      ;; monk-dev brings d, D and P when it is loaded
+      ;; monk-dev brings d, D, P and C-p when it is loaded; a control key
+      ;; is named as Emacs names it
       (progn (require 'monk-dev)
              (let ((monk-agent-key-binding-functions (list #'monk-dev-agent-key-bindings)))
-               (should (equal '(?g ?p ?U ?d ?D ?P ?q) (mapcar #'car (monk-agent-key-bindings))))))
+               (should (equal '(?g ?p ?U ?d ?D ?P ?\C-p ?q) (mapcar #'car (monk-agent-key-bindings))))
+               (let* ((monk-cli--utf8 t)
+                      (monk-cli--keys-bindings (monk-agent-key-bindings))
+                      (monk-cli--keys-note (monk-agent-keys-note))
+                      (monk-cli--keys-label monk-agent-keys-label))
+                 (should (string-match-p "`C-p' magit" (monk-cli-keys-help)))
+                 (should-not (string-match-p "\x10" (monk-cli-keys-help)))
+                 (should (= 2 (length (monk-cli-keys-help-lines)))))))
       ;; the start hands the label to the reader with the bindings and the note
       (let ((started nil) (monk-cli--tty t))
         (cl-letf (((symbol-function 'monk-cli-keys-start)

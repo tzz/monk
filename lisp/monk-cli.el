@@ -576,7 +576,8 @@ take the agent down."
        (binding
         (condition-case err
             (funcall (nth 1 binding))
-          (error (monk-cli-print-line (format "key `%c': %s" char (error-message-string err))))))
+          (error (monk-cli-print-line (format "key `%s': %s" (single-key-description char)
+                                              (error-message-string err))))))
        ((memq char '(?? ?h))
         (monk-cli-print-line (monk-cli-keys-help)))))))
 
@@ -587,15 +588,40 @@ take the agent down."
   "Return UTF8 on a UTF-8 terminal, else ASCII."
   (if monk-cli--utf8 utf8 ascii))
 
+(defcustom monk-cli-keys-help-width 80
+  "Columns the key help may use before it continues on the next line.
+A continuation line is indented to the first key."
+  :type 'integer)
+
+(defun monk-cli-keys-help-lines ()
+  "Return the lines that name every bound key, then `monk-cli--keys-note'.
+The first starts with `monk-cli--keys-label'; items are separated by
+`; ' and a line that would pass `monk-cli-keys-help-width' breaks
+before the item, which then starts a line indented under the first.
+Keys are quoted the way Emacs quotes them in documentation: `g',
+`C-p'."
+  (let* ((label (concat (or monk-cli--keys-label monk-cli-keys-default-label) ": "))
+         (items (append (mapcar (lambda (b) (format "`%s' %s" (single-key-description (nth 0 b)) (nth 2 b)))
+                                monk-cli--keys-bindings)
+                        (list (concat "`?' " monk-cli-keys-help-text))
+                        (and monk-cli--keys-note (list monk-cli--keys-note))))
+         (indent (make-string (string-width label) ?\s))
+         (lines nil)
+         (line label)
+         (first t))
+    (dolist (item items)
+      (cond
+       (first (setq line (concat line item) first nil))
+       ((> (string-width (concat line "; " item)) monk-cli-keys-help-width)
+        (push line lines)
+        (setq line (concat indent item)))
+       (t (setq line (concat line "; " item)))))
+    (push line lines)
+    (nreverse lines)))
+
 (defun monk-cli-keys-help ()
-  "Return one line that names every bound key, then `monk-cli--keys-note'.
-The line starts with `monk-cli--keys-label'.  Keys are quoted the way
-Emacs quotes them in documentation: `g'."
-  (concat (or monk-cli--keys-label monk-cli-keys-default-label) ": "
-          (mapconcat (lambda (b) (format "`%c' %s" (nth 0 b) (nth 2 b)))
-                     monk-cli--keys-bindings "; ")
-          "; `?' " monk-cli-keys-help-text
-          (if monk-cli--keys-note (concat "; " monk-cli--keys-note) "")))
+  "Return `monk-cli-keys-help-lines' as one string, a newline between lines."
+  (string-join (monk-cli-keys-help-lines) "\n"))
 
 (defun monk-cli--keys-stty (device mode)
   "Run `stty MODE' on terminal DEVICE; nil when stty is not there."

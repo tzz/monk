@@ -702,8 +702,10 @@ so `~' in the policy lands there."
           (monk-cli--keys-filter nil "q")
           (monk-testdrive--checks
            (cons (equal '((t . "key g")) converges) (format "g: %S" converges))
-           (cons (seq-some (lambda (l) (and (string-match-p "\\`autopilot keys: `g' \\(converge now\\|🔄\\); `p' pending \\(updates\\|📦\\); `U' upgrade; `q' \\(stop after this run\\|🛑 after\\); `\\?' " l)
-                                             (string-match-p "; `C-c' \\(interrupts\\|🛑\\) now\\'" l)))
+           ;; the help may break onto a second line: read it as one
+           (cons (seq-some (lambda (l) (let ((flat (replace-regexp-in-string "\n +" "; " l t t)))
+                                         (and (string-match-p "\\`autopilot keys: `g' \\(converge now\\|🔄\\); `p' pending \\(updates\\|📦\\); `U' upgrade; `q' \\(stop after this run\\|🛑 after\\); `\\?' " flat)
+                                              (string-match-p "; `C-c' \\(interrupts\\|🛑\\) now\\'" flat))))
                            printed)
                  (format "?: %S" printed))
            (cons (null monk-agent--running) "q did not stop the loop")
