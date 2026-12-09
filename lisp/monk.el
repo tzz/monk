@@ -87,13 +87,13 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-08.8"
+(defconst monk-build "2026-12-09.2"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
 
 (defconst monk-libraries
-  '(monk monk-cell monk-file monk-system monk-package monk-updates monk-sync monk-repo monk-inventory
+  '(monk monk-cell monk-file monk-system monk-package monk-updates monk-status-file monk-sync monk-repo monk-inventory
     monk-event monk-history monk-ui monk-watch monk-agent monk-cli monk-bridge
     monk-translate monk-embark monk-detach monk-connect monk-etcd monk-enroll monk-reload monk-testdrive monk-tutorial)
   "Every Monk library, for `monk-version'.")
