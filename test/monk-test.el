@@ -1471,8 +1471,8 @@ clean to push, refuses what is behind, and names what it left."
             (should (string-prefix-p "; UNCOMMITTED 2" (cdr (car (last first)))))))))))
 
 (ert-deftest monk-test-dev-keys-on-the-terminal-and-in-monk ()
-  "The agent's d prints the summary, P pushes; d in *monk* opens *monk-dev* for
-the machine at point, where D fills the diff buffer and P pushes after a yes."
+  "The agent's d prints the summary, U pushes; d in *monk* opens *monk-dev* for
+the machine at point, where D fills the diff buffer and U pushes after a yes."
   (skip-unless (executable-find "git"))
   (require 'monk-dev) (require 'monk-agent) (require 'monk-ui)
   (monk-test-with-tmpdir dir
@@ -1501,9 +1501,9 @@ the machine at point, where D fills the diff buffer and P pushes after a yes."
         (setq printed nil)
         (let ((monk-agent--queued-key-actions nil))
           (let ((monk-agent--converging t))
-            (monk-cli--keys-filter nil "PP")
-            (should (equal '(?P) (mapcar #'car monk-agent--queued-key-actions)))
-            (should (equal 2 (seq-count (lambda (l) (string-match-p "`P': push queued after this run" l)) printed)))
+            (monk-cli--keys-filter nil "UU")
+            (should (equal '(?U) (mapcar #'car monk-agent--queued-key-actions)))
+            (should (equal 2 (seq-count (lambda (l) (string-match-p "`U': push queued after this run" l)) printed)))
             (monk-agent--serve-queued-key-actions)
             (should (= 2 (length printed))))
           (monk-agent--serve-queued-key-actions)
@@ -9616,7 +9616,7 @@ the loop, and no reader is started off a terminal or when the option is off."
     (cl-letf (((symbol-function 'monk-agent--full-converge-1)
                (lambda (_policy timed) (push monk-agent--run-origin origins) (push timed converges)))
               ((symbol-function 'monk-cli-print-line) (lambda (text) (push text printed))))
-      (should (equal '(?g ?p ?U ?q) (mapcar #'car (monk-agent-key-bindings))))
+      (should (equal '(?g ?p ?P ?q) (mapcar #'car (monk-agent-key-bindings))))
       ;; g: a timed converge (reload first), tagged with the key
       (funcall (nth 1 (assq ?g (monk-agent-key-bindings))))
       (should (equal '(t) converges))
@@ -9647,7 +9647,7 @@ the loop, and no reader is started off a terminal or when the option is off."
              (monk-cli--keys-label monk-agent-keys-label))
         ;; the words do not fit 80 columns: the line breaks before an
         ;; item, the rest indented under the first key
-        (should (equal (concat "autopilot keys: `g' converge now; `p' pending updates; `U' upgrade\n"
+        (should (equal (concat "autopilot keys: `g' converge now; `p' pending updates; `P' upgrade\n"
                                "                `q' stop after this run; `?' help; `C-c' interrupts now")
                        (monk-cli-keys-help)))
         (should (seq-every-p (lambda (l) (<= (string-width l) monk-cli-keys-help-width))
@@ -9657,24 +9657,24 @@ the loop, and no reader is started off a terminal or when the option is off."
              (monk-cli--keys-note (monk-agent-keys-note))
              (monk-cli--keys-label monk-agent-keys-label))
         ;; glyphs are two columns wide: 85 in all, so the note moves down
-        (should (equal (concat "autopilot keys: `g' 🔄; `p' pending 📦; `U' upgrade; `q' 🛑 after; `?' help\n"
+        (should (equal (concat "autopilot keys: `g' 🔄; `p' pending 📦; `P' upgrade; `q' 🛑 after; `?' help\n"
                                "                `C-c' 🛑 now")
                        (monk-cli-keys-help))))
       ;; a library's keys come after the agent's own and before q
       (let ((monk-agent-key-binding-functions
-             (list (lambda () (list (list ?d #'ignore "push summary") (list ?P #'ignore "push"))))))
-        (should (equal '(?g ?p ?U ?d ?P ?q) (mapcar #'car (monk-agent-key-bindings))))
+             (list (lambda () (list (list ?d #'ignore "push summary") (list ?U #'ignore "push"))))))
+        (should (equal '(?g ?p ?P ?d ?U ?q) (mapcar #'car (monk-agent-key-bindings))))
         (let* ((monk-cli--utf8 nil)
                (monk-cli--keys-bindings (monk-agent-key-bindings))
                (monk-cli--keys-note (monk-agent-keys-note))
                (monk-cli--keys-label monk-agent-keys-label))
-          (should (string-match-p "`U' upgrade\n +`d' push summary; `P' push; `q' stop after this run; "
+          (should (string-match-p "`P' upgrade\n +`d' push summary; `U' push; `q' stop after this run; "
                                   (monk-cli-keys-help)))))
       ;; monk-dev brings d, D, P and C-p when it is loaded; a control key
       ;; is named as Emacs names it
       (progn (require 'monk-dev)
              (let ((monk-agent-key-binding-functions (list #'monk-dev-agent-key-bindings)))
-               (should (equal '(?g ?p ?U ?d ?D ?P ?\C-p ?q) (mapcar #'car (monk-agent-key-bindings))))
+               (should (equal '(?g ?p ?P ?d ?D ?U ?\C-p ?q) (mapcar #'car (monk-agent-key-bindings))))
                (let* ((monk-cli--utf8 t)
                       (monk-cli--keys-bindings (monk-agent-key-bindings))
                       (monk-cli--keys-note (monk-agent-keys-note))
@@ -10163,7 +10163,7 @@ take a command this way."
       (should (string-match-p "^demo keys: `x' x; `\\?' help; note-x$" output)))))
 
 (ert-deftest monk-test-agent-keys-p-and-U ()
-  "p prints the last snapshot; U queues during a run, else upgrades each group
+  "p prints the last snapshot; P queues during a run, else upgrades each group
 on the terminal, records an event per group, and converges after."
   (monk-test-with-tmpdir dir
     (let* ((m (monk-test-machine))
@@ -10203,18 +10203,18 @@ on the terminal, records an event per group, and converges after."
         ;; pending says so at once
         (let ((monk-agent--updates nil) (monk-agent--queued-key-actions nil))
           (monk-agent--key-upgrade)
-          (should (string-match-p "`U': upgrade queued for the first converge that looks" (car printed)))
-          (should (equal '(?U) (mapcar #'car monk-agent--queued-key-actions))))
+          (should (string-match-p "`P': upgrade queued for the first converge that looks" (car printed)))
+          (should (equal '(?P) (mapcar #'car monk-agent--queued-key-actions))))
         (let ((monk-agent--updates (list (current-time))))
           (monk-agent--key-upgrade)
-          (should (string-match-p "`U': nothing pending\\'" (car printed))))
+          (should (string-match-p "`P': nothing pending\\'" (car printed))))
         (should-not ran)
         ;; U during a run: queued once, served once the run is over
         (let ((monk-agent--converging t))
           (monk-agent--key-upgrade)
           (monk-agent--key-upgrade)
-          (should (equal '(?U) (mapcar #'car monk-agent--queued-key-actions)))
-          (should (string-match-p "`U': upgrade queued after this run" (car printed)))
+          (should (equal '(?P) (mapcar #'car monk-agent--queued-key-actions)))
+          (should (string-match-p "`P': upgrade queued after this run" (car printed)))
           (should-not ran)
           (monk-agent--serve-queued-key-actions)
           (should-not ran))
@@ -10237,7 +10237,7 @@ on the terminal, records an event per group, and converges after."
         (setq monk-agent--updates (cons (current-time) (list group)))
         (should (string-match-p "updates: 2" (substring-no-properties (monk-agent--updates-note))))
         (let ((monk-agent-key-binding-functions nil))
-          (should (equal '(?g ?p ?U ?q) (mapcar #'car (monk-agent-key-bindings)))))))))
+          (should (equal '(?g ?p ?P ?q) (mapcar #'car (monk-agent-key-bindings)))))))))
 
 (provide 'monk-test)
 ;;; monk-test.el ends here

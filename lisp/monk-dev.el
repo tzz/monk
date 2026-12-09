@@ -61,8 +61,8 @@
 ;; where, UNCOMMITTED in red; `monk-dev-diff-text' is the full diff of
 ;; that; `monk-dev-push' pushes every checkout that is ahead and not
 ;; behind, and names the uncommitted files it leaves.  The agent binds
-;; them to `d', `D' and `P' on its terminal; `d' in *monk* opens the
-;; same in a buffer, where `D' and `P' do the rest.
+;; them to `d', `D' and `U' on its terminal; `d' in *monk* opens the
+;; same in a buffer, where `D' and `U' do the rest.
 
 ;;; Code:
 
@@ -117,7 +117,7 @@ A branch's own `branch.NAME.remote' wins, and a push goes where
 ;;               machine; this one is made with `git worktree add'
 ;;   :pull       nil leaves the checkout alone on a converge; status and
 ;;               push still see it.  Default t.
-;;   :push       nil keeps `P' off it.  Default t.
+;;   :push       nil keeps `U' off it.  Default t.
 ;;
 ;; Among a project's checkout lines, `:note TEXT' is a word about the
 ;; project; `monk-dev-edit' (monk-dev-edit.el) shows and keeps it.
@@ -539,7 +539,7 @@ conflict aborts and says which files."
    (after :type list :doc "Shell commands run in the checkout after HEAD moved.")
    (pull :type boolean :default t :slot update
          :doc "Update on each run.  Nil leaves the checkout alone; status and push still see it.")
-   (push :type boolean :default t :doc "Whether P pushes this checkout.")
+   (push :type boolean :default t :doc "Whether U pushes this checkout.")
    (load-path :type list :doc "Subdirectories Emacs loads the project from, in order; \"\" is the checkout."))
   :init ((unless (plist-get args :branch)
            (signal 'monk-argument-error (list (format "monk-checkout %s: :branch is required" path))))
@@ -1108,7 +1108,7 @@ Nil, with a line, when the policy has none."
     (and resources (monk-dev-status (monk-dev--agent-machine) resources fetch))))
 
 (defun monk-dev--summary-now ()
-  "Fetch, then print what P would push and what is uncommitted."
+  "Fetch, then print what U would push and what is uncommitted."
   (let ((states (monk-dev--agent-states t)))
     (when states
       (monk-dev--print-lines (monk-dev-summary-lines states)))))
@@ -1138,7 +1138,7 @@ Nil, with a line, when the policy has none."
 ;; serves them when the run ends, in the order pressed, once each.
 
 (defun monk-dev-agent-key-summary ()
-  "The d key: what P would push and what is uncommitted, after any run."
+  "The d key: what U would push and what is uncommitted, after any run."
   (monk-agent-key-after-run ?d "push summary" #'monk-dev--summary-now))
 
 (defun monk-dev-agent-key-diff ()
@@ -1146,8 +1146,8 @@ Nil, with a line, when the policy has none."
   (monk-agent-key-after-run ?D "push diff" #'monk-dev--diff-now))
 
 (defun monk-dev-agent-key-push ()
-  "The P key: the push, after any run."
-  (monk-agent-key-after-run ?P "push" #'monk-dev--push-now))
+  "The U key: the push, after any run."
+  (monk-agent-key-after-run ?U "push" #'monk-dev--push-now))
 
 (defun monk-dev-agent-key-magit ()
   "The control-p key: the first checkout with uncommitted work, in Magit.
@@ -1169,10 +1169,10 @@ too: it only opens a buffer in the session."
                    (string-trim (monk-exec-output exec))))))))))
 
 (defun monk-dev-agent-key-bindings ()
-  "The agent's d, D, P and C-p, for `monk-agent-key-binding-functions'."
+  "The agent's d, D, U and C-p, for `monk-agent-key-binding-functions'."
   (list (list ?d #'monk-dev-agent-key-summary (monk-cli-text "📤 summary" "push summary"))
         (list ?D #'monk-dev-agent-key-diff (monk-cli-text "📤 diff" "push diff"))
-        (list ?P #'monk-dev-agent-key-push (monk-cli-text "📤 push" "push"))
+        (list ?U #'monk-dev-agent-key-push (monk-cli-text "📤 push" "push"))
         (list ?\C-p #'monk-dev-agent-key-magit "magit")))
 
 (add-hook 'monk-agent-key-binding-functions #'monk-dev-agent-key-bindings)
@@ -1204,7 +1204,7 @@ too: it only opens a buffer in the session."
     (define-key map (kbd "d") #'monk-dev-refresh)
     (define-key map (kbd "g") #'monk-dev-fetch)
     (define-key map (kbd "D") #'monk-dev-show-diff)
-    (define-key map (kbd "P") #'monk-dev-push-command)
+    (define-key map (kbd "U") #'monk-dev-push-command)
     (define-key map (kbd "RET") #'monk-dev-visit)
     (define-key map (kbd "n") #'monk-dev-next)
     (define-key map (kbd "p") #'monk-dev-previous)
@@ -1236,7 +1236,7 @@ A line's state segment becomes the `monk-dev-state' text property."
         (line (line-number-at-pos)))
     (erase-buffer)
     (insert (propertize (format "Checkouts on %s" (oref monk-dev--machine name)) 'face 'monk-dev-project)
-            (propertize "  d refresh  g fetch  D diff  P push  RET visit  ? help\n\n" 'face 'monk-dev-ok))
+            (propertize "  d refresh  g fetch  D diff  U push  RET visit  ? help\n\n" 'face 'monk-dev-ok))
     (monk-dev--insert-lines (monk-dev-summary-lines monk-dev--states))
     (goto-char (point-min))
     (forward-line (1- line))))
@@ -1351,7 +1351,7 @@ With FETCH, fetch first.  Return the buffer."
 (defun monk-dev-help ()
   "Say what the keys do."
   (interactive)
-  (message "d refresh  g fetch+refresh  D full diff  P push  RET visit  n/p move  q quit"))
+  (message "d refresh  g fetch+refresh  D full diff  U push  RET visit  n/p move  q quit"))
 
 (monk-note-load 'monk-dev)
 (provide 'monk-dev)

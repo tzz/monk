@@ -52,7 +52,7 @@
     (after . "Shell commands run after HEAD moved, a list of strings")
     (worktree-of . "Main checkout this one is a worktree of, or nil")
     (pull . "Update on a converge")
-    (push . "P pushes it"))
+    (push . "U pushes it"))
   "The fields of a checkout line `e' offers, with their prompts.")
 
 (defconst monk-dev-edit-project-fields
