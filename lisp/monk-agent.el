@@ -54,6 +54,10 @@
 ;;   {"op":"plan"}              -> dry run now, events streamed back
 ;;   {"op":"run"}               -> converge now, events streamed back
 ;; Every response line is a `monk-event' record or {"op":..., "ok":...}.
+;; A client must keep its write side open until it has the last line:
+;; Emacs has no half-close, so a client that shuts down its write side
+;; (Apple's nc does that at EOF on stdin) is a hang-up, and the rest of
+;; the stream is dropped.  `socat -t' and a held-open stdin both work.
 ;; From the controller, `monk-agent-query' sends a request through
 ;; `systemd-run' or `socat' over TRAMP, so no port is opened.
 ;;
@@ -68,6 +72,7 @@
 (require 'monk-event)
 (require 'monk-cli)
 (require 'monk-updates)
+(require 'monk-status-file)
 (defvar monk-reload-last-failures)
 (require 'timer)
 ;; Every agent run goes to the history database when this Emacs has
@@ -1326,11 +1331,15 @@ endpoint, and common keys.  Call inside a policy."
 Bound per connection by the socket server.")
 
 (defun monk-agent--respond (object)
-  "Write OBJECT as one JSON line to stdout, or to the connection being served."
-  (let ((line (monk-event-line object)))
-    (if (and monk-agent--respond-to (process-live-p monk-agent--respond-to))
-        (process-send-string monk-agent--respond-to line)
-      (princ line))))
+  "Write OBJECT as one JSON line to the connection being served, or to stdout.
+Stdout is the endpoint shape, where the connection is stdio.  A socket
+client that hung up gets nothing: its lines must not land on the
+agent's terminal (2026-12-09: a client that half-closed right after
+its request painted every result over the progress line)."
+  (cond ((null monk-agent--respond-to)
+         (princ (monk-event-line object)))
+        ((process-live-p monk-agent--respond-to)
+         (process-send-string monk-agent--respond-to (monk-event-line object)))))
 
 (defun monk-agent--ledger-tail (n)
   "Return the last N lines of the ledger as strings, oldest first."

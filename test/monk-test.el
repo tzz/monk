@@ -5009,6 +5009,31 @@ this suite reports inotify and delivers nothing."
         (should (monk-run-dry-run run))
         (should (= 2 (monk-run-count run 'would-repair)))))))
 
+(ert-deftest monk-test-agent-respond-drops-lines-for-a-client-that-hung-up ()
+  "No connection means stdout; a dead connection means nothing at all.
+2026-12-09: a SwiftBar client sent a run request through Apple's nc,
+which half-closes at EOF on stdin.  Emacs took that as a hang-up and
+every result line went to the agent's terminal instead."
+  (skip-unless (featurep 'make-network-process))
+  (monk-test-with-tmpdir dir
+    (let* ((path (concat dir "s.sock"))
+           (server (make-network-process :name "monk-test-respond" :server t :family 'local
+                                         :service path :noquery t))
+           (client (make-network-process :name "monk-test-respond-client" :family 'local
+                                         :service path :noquery t)))
+      (unwind-protect
+          (progn
+            (should (equal "{\"op\":\"x\"}\n"
+                           (let ((monk-agent--respond-to nil))
+                             (with-output-to-string (monk-agent--respond '((op . "x")))))))
+            (delete-process client)
+            (should-not (process-live-p client))
+            (should (equal ""
+                           (let ((monk-agent--respond-to client))
+                             (with-output-to-string (monk-agent--respond '((op . "x"))))))))
+        (ignore-errors (delete-process client))
+        (ignore-errors (delete-process server))))))
+
 (ert-deftest monk-test-agent-query-parses-socat-output ()
   (let ((m (monk-test-machine)))
     (cl-letf (((symbol-function 'monk-exec)
@@ -9863,6 +9888,73 @@ not look."
                                    :passes 1 :only (list (cons "testbox" "set")))))
         (should-not (monk-run-pending-updates-checked-p run))
         (should-not (seq-find (lambda (c) (equal (cadr c) "outdated")) calls))))))
+
+(ert-deftest monk-test-status-file-written-after-a-full-converge ()
+  "A full apply writes `monk-status-file': the pending update groups,
+the checkouts that need a hand, the fail count.  Atomic, 0600.  A dry
+run leaves the file alone.  A checkout that was kept is not listed; a
+deferred one carries behind, ahead and the dirty files."
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine)) (monk-log-level nil)
+           (monk-status-file (concat dir "status.json"))
+           (monk-updates-exclude nil)
+           (monk-updates-emacs nil)
+           (installed "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}"))
+      (cl-letf (((symbol-function 'monk-exec)
+                 (lambda (_m program &rest args)
+                   (pcase (cons program (seq-take-while #'stringp args))
+                     (`("brew" "info" "--json=v2" "--installed") (monk-exec-create :exit-code 0 :output installed))
+                     (`("brew" "outdated" "--verbose" "--formula")
+                      (monk-exec-create :exit-code 0 :output "ffmpeg (7.1) < 7.1.1\nnode (23.1.0) < 23.2.0\n"))
+                     (`("brew" "list" "--pinned") (monk-exec-create :exit-code 0 :output ""))
+                     (_ (monk-exec-create :exit-code 0 :output "")))))
+                ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
+                ((symbol-function 'monk-network-up-p) (lambda () t))
+                ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
+        ;; the hook path: a real converge writes the file
+        (monk-converge m (lambda (_m) (monk-brew "set" '("jq") :classes nil)) :passes 1)
+        (should (file-exists-p monk-status-file))
+        (should (= #o600 (file-modes monk-status-file)))
+        (should-not (file-exists-p (concat monk-status-file ".tmp")))
+        (let ((status (monk-status-file-read)))
+          ;; host is the box that wrote the file, not a run machine's label
+          (should (equal (system-name) (alist-get 'host status)))
+          (should (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}T" (alist-get 'time status)))
+          (should (= 0 (alist-get 'failed status)))
+          (should (= 2 (alist-get 'updates_count status)))
+          (should (eq t (alist-get 'updates_checked status)))
+          (should (equal '((machine . "testbox") (label . "brew") (names "ffmpeg" "node"))
+                         (car (alist-get 'updates status))))
+          (should (null (alist-get 'checkouts status))))
+        ;; a dry run does not touch it
+        (let ((before (file-attribute-modification-time (file-attributes monk-status-file))))
+          (sleep-for 0.05)
+          (monk-converge m (lambda (_m) (monk-brew "set" '("jq") :classes nil)) :passes 1 :dry-run t)
+          (should (time-equal-p before (file-attribute-modification-time (file-attributes monk-status-file))))))
+      ;; the checkout part, from results as `monk-checkout' leaves them
+      (let* ((kept (monk-node-create
+                    :machine m :resource nil
+                    :result (monk-result-create :machine "testbox" :name "~/src/fine" :type "checkout" :status 'kept)))
+             (deferred (monk-node-create
+                        :machine m :resource nil
+                        :result (monk-result-create :machine "testbox" :name "~/src/monk" :type "checkout" :status 'deferred
+                                                    :changes '(:behind "a1b2c3d" :dirty ("lisp/monk.el") :ahead 2)
+                                                    :comment "dirty: lisp/monk.el")))
+             (pulled (monk-node-create
+                      :machine m :resource nil
+                      :result (monk-result-create :machine "testbox" :name "~/src/efrit" :type "checkout" :status 'repaired
+                                                  :changes '(:behind "f00ba7"))))
+             (other (monk-node-create
+                     :machine m :resource nil
+                     :result (monk-result-create :machine "testbox" :name "~/.zshrc" :type "symlink" :status 'repaired)))
+             (checkouts (append (monk-status-file--checkouts (list kept deferred pulled other)) nil)))
+        (should (= 2 (length checkouts)))
+        (should (equal '((machine . "testbox") (path . "~/src/monk") (status . "deferred")
+                         (behind . "a1b2c3d") (ahead . 2) (dirty . ["lisp/monk.el"])
+                         (comment . "dirty: lisp/monk.el"))
+                       (car checkouts)))
+        (should (equal '((machine . "testbox") (path . "~/src/efrit") (status . "repaired") (behind . "f00ba7"))
+                       (cadr checkouts)))))))
 
 (ert-deftest monk-test-updates-terminal-command-reaches-a-remote-machine ()
   "A remote group's command is wrapped in ssh -t with the machine's user and port;
