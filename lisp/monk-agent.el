@@ -287,7 +287,7 @@ older list.")
   "Key actions that wait: (CHAR LABEL FUNCTION READY-P), oldest first.
 A key pressed during a run goes here until the run ends; a key that
 needs what a converge finds (READY-P false) until one found it.  `p',
-`U' and a library's keys use it; the agent loop serves them.")
+`P' and a library's keys use it; the agent loop serves them.")
 
 (defun monk-agent-key-after-run (char label function &optional ready-p)
   "Run FUNCTION now, or once it can; CHAR and LABEL name the key on the terminal.
@@ -535,7 +535,7 @@ in use, nil when nothing could be watched."
 (defcustom monk-agent-terminal-keys t
   "When non-nil, the agent in a terminal answers single keys.
 g converges now (reload first, as the timer does), p lists the
-pending package updates, U upgrades them on this terminal, q stops
+pending package updates, P upgrades them on this terminal, q stops
 the agent, ? prints the list.  Off a terminal nothing is read."
   :type 'boolean)
 
@@ -557,17 +557,17 @@ converge looked, the key waits for the first that does."
     (monk-agent-key-after-run ?p "pending updates" #'monk-agent--updates-now #'monk-agent--updates-known-p)))
 
 (defun monk-agent--key-upgrade ()
-  "The U key: upgrade the pending packages, on this terminal.
+  "The P key: upgrade the pending packages, on this terminal.
 During a run the upgrade waits for the run to end, as a converge
 would; the package managers hold one lock each.  Before any converge
 looked, it waits for the first that does.  With nothing pending the
 key says so and does nothing."
   (cond
    ((not (monk-agent--updates-known-p))
-    (monk-agent-key-after-run ?U "upgrade" #'monk-agent--upgrade-now #'monk-agent--updates-known-p))
+    (monk-agent-key-after-run ?P "upgrade" #'monk-agent--upgrade-now #'monk-agent--updates-known-p))
    ((null (cdr monk-agent--updates))
-    (monk-cli-print-line (format "%s `U': nothing pending" (monk-cli--color "1" "monk-agent"))))
-   (t (monk-agent-key-after-run ?U "upgrade" #'monk-agent--upgrade-now))))
+    (monk-cli-print-line (format "%s `P': nothing pending" (monk-cli--color "1" "monk-agent"))))
+   (t (monk-agent-key-after-run ?P "upgrade" #'monk-agent--upgrade-now))))
 
 (defun monk-agent--upgrade-now ()
   "Upgrade every pending group on the terminal, record each, then converge.
@@ -580,8 +580,8 @@ served the queue and found the list empty, says so and stops."
         (bold (monk-cli--color "1" "monk-agent")))
     (setq monk-agent--updates nil)
     (if (null groups)
-        (monk-cli-print-line (format "%s `U': nothing pending" bold))
-    (monk-cli-print-line (format "%s `U': upgrading %d package%s in %d group%s; answer any prompts here"
+        (monk-cli-print-line (format "%s `P': nothing pending" bold))
+    (monk-cli-print-line (format "%s `P': upgrading %d package%s in %d group%s; answer any prompts here"
                                  bold (monk-updates-count groups) (if (= 1 (monk-updates-count groups)) "" "s")
                                  (length groups) (if (= 1 (length groups)) "" "s")))
     (dolist (group groups)
@@ -604,7 +604,7 @@ served the queue and found the list empty, says so and stops."
                      (cond ((null exit) (monk-cli--color "33" "no terminal; nothing ran"))
                            ((eql exit 0) "done")
                            (t (monk-cli--color "31" (format "exit %s" exit))))))))))
-    (let ((monk-agent--run-origin "key U"))
+    (let ((monk-agent--run-origin "key P"))
       (monk-agent--full-converge monk-agent--policy)))))
 
 (defun monk-agent--append-event (event)
@@ -655,7 +655,7 @@ On a UTF-8 terminal a description is a glyph, see `monk-cli-text'.
 `monk-agent-key-binding-functions' add theirs before `q'."
   (append (list (list ?g #'monk-agent--key-converge (monk-cli-text "🔄" "converge now"))
                 (list ?p #'monk-agent--key-updates (monk-cli-text "pending 📦" "pending updates"))
-                (list ?U #'monk-agent--key-upgrade "upgrade"))
+                (list ?P #'monk-agent--key-upgrade "upgrade"))
           (mapcan (lambda (function) (copy-sequence (funcall function)))
                   monk-agent-key-binding-functions)
           (list (list ?q #'monk-agent--key-stop (monk-cli-text "🛑 after" "stop after this run")))))

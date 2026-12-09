@@ -26,7 +26,7 @@
 ;; what it could upgrade, asks Emacs the same about its packages, and
 ;; leaves the answer on the run.  The summary line counts it, the
 ;; agent shows the count on its watching line, `p' on the agent's
-;; terminal lists it, and `U' upgrades it there, with the terminal
+;; terminal lists it, and `P' upgrades it there, with the terminal
 ;; attached so a password prompt or a question can be answered.
 ;;
 ;; Sources are functions of a machine, a run, and its nodes, returning
@@ -245,7 +245,7 @@ the manager's environment goes through env."
 ;;;; Source: Emacs packages
 
 (defconst monk-updates-emacs-review-message
-  "monk-updates: %d package(s) need review and no Emacs session answers: %s.  Start a server in Emacs (M-x server-start) and press U again, or upgrade them there."
+  "monk-updates: %d package(s) need review and no Emacs session answers: %s.  Start a server in Emacs (M-x server-start) and press P again, or upgrade them there."
   "What the batch child says about packages it left for a review it cannot hold.")
 
 (defconst monk-updates-emacs-vc-review-message

@@ -704,13 +704,13 @@ so `~' in the policy lands there."
            (cons (equal '((t . "key g")) converges) (format "g: %S" converges))
            ;; the help may break onto a second line: read it as one
            (cons (seq-some (lambda (l) (let ((flat (replace-regexp-in-string "\n +" "; " l t t)))
-                                         (and (string-match-p "\\`autopilot keys: `g' \\(converge now\\|🔄\\); `p' pending \\(updates\\|📦\\); `U' upgrade; `q' \\(stop after this run\\|🛑 after\\); `\\?' " flat)
+                                         (and (string-match-p "\\`autopilot keys: `g' \\(converge now\\|🔄\\); `p' pending \\(updates\\|📦\\); `P' upgrade; `q' \\(stop after this run\\|🛑 after\\); `\\?' " flat)
                                               (string-match-p "; `C-c' \\(interrupts\\|🛑\\) now\\'" flat))))
                            printed)
                  (format "?: %S" printed))
            (cons (null monk-agent--running) "q did not stop the loop")
            (cons (null (monk-agent--keys-start)) "a reader started with no terminal")))))
-    (monk-testdrive--step "agent" "pending updates: a full run asks each manager; p lists them, U upgrades on the terminal"
+    (monk-testdrive--step "agent" "pending updates: a full run asks each manager; p lists them, P upgrades on the terminal"
       ;; brew is faked: the machine need not have it, and nothing is
       ;; upgraded for real; the terminal is faked the same way
       (let* ((printed nil) (ran nil) (converges 0)
@@ -759,7 +759,7 @@ so `~' in the policy lands there."
                                                                    (buffer-string))))
                    "no upgrade event in the ledger")
              (cons (null monk-agent--updates) "the list was not cleared for the next converge"))))))
-    (monk-testdrive--step "agent" "checkouts: a dirty tree is skipped and named, a clean one rebases; d says what P pushes"
+    (monk-testdrive--step "agent" "checkouts: a dirty tree is skipped and named, a clean one rebases; d says what U pushes"
       ;; a bare origin and one checkout under the throwaway home; the
       ;; remote moves by a second clone that pushes
       (require 'monk-dev)
