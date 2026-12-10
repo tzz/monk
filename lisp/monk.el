@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-09.3"
+(defconst monk-build "2026-12-10.1"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -2338,6 +2338,56 @@ class need not know: a git `ls-remote', an rsync over ssh, and a
   "Return why ENDPOINT was marked refused this run, or nil."
   (monk-run-context-get (monk-network--refused-key endpoint)))
 
+(defconst monk-network-offline-signatures
+  '(("Could not resolve host" . "does not resolve")
+    ("Could not resolve hostname" . "does not resolve")
+    ("Temporary failure in name resolution" . "does not resolve")
+    ("nodename nor servname provided" . "does not resolve")
+    ("Name or service not known" . "does not resolve")
+    ("Network is unreachable" . "is not reachable, no network")
+    ("No route to host" . "has no route")
+    ("Failed to connect to" . "does not answer")
+    ("Could not connect to server" . "does not answer")
+    ("Connection timed out" . "does not answer")
+    ("Operation timed out" . "does not answer"))
+  "Texts in a failed command's output that mean the network is gone.
+Each entry is (NEEDLE . REASON).  The probe before the resource said
+its endpoint was there; it can be wrong when the resolver answers
+from its cache or the link dropped a moment later (a laptop coming
+back online, 2026-12-10: `git ls-remote' failed with `Could not
+resolve host' in a run where twelve other resources were offline).
+The command's own words win: the resource is offline, per
+`monk-offline-policy', and the endpoint is marked down for the rest
+of the run.  Distinct from `monk-unreachable-error-regexp', which is
+about the machine the resource runs on.")
+
+(defun monk-network-offline-reason (text)
+  "Return the `monk-network-offline-signatures' reason TEXT shows, or nil."
+  (and (stringp text)
+       (cdr (seq-find (lambda (sig) (string-match-p (regexp-quote (car sig)) text))
+                      monk-network-offline-signatures))))
+
+(defun monk-network-note-offline (resource text)
+  "Mark the endpoints of RESOURCE down this run when TEXT says the network is gone.
+Return (ENDPOINT . REASON) for the resource's first endpoint, as the
+probe would, or nil when TEXT is an ordinary failure, RESOURCE names
+no endpoint, or `monk-offline-policy' is `fail'.  The marks are the
+probe's own cache entries, so the next resource to the endpoint, or
+into its domain, skips without knocking."
+  (let ((reason (monk-network-offline-reason text))
+        (endpoints (monk-resource-network-hosts resource)))
+    (when (and reason endpoints (not (eq monk-offline-policy 'fail)))
+      (let ((found nil))
+        (dolist (endpoint endpoints)
+          (let* ((host (monk-endpoint-host endpoint))
+                 (said (format "%s %s, the command found" host reason)))
+            (unless found (setq found (cons endpoint said)))
+            (when monk--current-run
+              (monk-run-context-put (list 'network-host endpoint) said)
+              (let ((key (monk-network--domain-down-key host)))
+                (when key (monk-run-context-put key t))))))
+        found))))
+
 (defun monk-resource-offline-host (resource &optional machine)
   "Return the first network endpoint of RESOURCE that is not there, or nil.
 The value is (ENDPOINT . REASON).  Nil when `monk-offline-policy' is
@@ -3644,6 +3694,16 @@ and command below sees it through `monk-machine-method'."
       ((eq (car err) 'monk-interrupted-error)
        (setf (monk-result-status result) monk-status-skipped
              (monk-result-comment result) (cadr err)))
+      ;; The command itself says the network is gone: the probe before
+      ;; it was fooled by a resolver cache or a link that dropped since.
+      ;; Offline, per `monk-offline-policy', as the probe would have
+      ;; said, and the endpoint is marked down for the rest of the run.
+      ((let ((offline (monk-network-note-offline resource (error-message-string err))))
+         (when offline
+           (setf (monk-result-status result)
+                 (if (eq monk-offline-policy 'kept) monk-status-kept monk-status-skipped)
+                 (monk-result-comment result) (monk-offline-comment offline))
+           t)))
       (t
        ;; A refusal by a host the resource reaches out to (ssh denied
        ;; our key, sshd throttling) marks the endpoint for the rest of

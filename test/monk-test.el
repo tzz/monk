@@ -6982,6 +6982,81 @@ untouched.  Eleven rsyncs to one box tripped MaxStartups on 2026-12-04."
           (should (= 0 (monk-run-offline-count run)))
           (should (string-match-p "refused: 3" (monk-cli-summary-line run))))))))
 
+(ert-deftest monk-test-offline-found-by-the-command ()
+  "When the probe said an endpoint was there but the command's own words say
+the network is gone (`Could not resolve host'), the resource is offline per
+`monk-offline-policy', not failed; the endpoint is marked down for the run,
+so the next resource to it skips without knocking; `fail' keeps the failure.
+A laptop coming back online, 2026-12-10."
+  (skip-unless (executable-find "git"))
+  (require 'monk-cli)
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine)) (monk-log-level nil)
+           (process-environment (append monk-test-git-identity process-environment))
+           (origin (concat dir "origin.git"))
+           (first (concat dir "first")) (second (concat dir "second"))
+           (url "https://forge.invalid/arjen/upiv.git")
+           (git-calls nil)
+           (policy (lambda (_m)
+                     (monk-git first url :branch "main")
+                     (monk-git second url :branch "main")
+                     (monk-directory (concat dir "after") :require (list first)))))
+      ;; two real clones whose remote is a host that will not resolve
+      (monk-test-git dir "init" "-q" "--bare" "-b" "main" origin)
+      (let ((seed (concat dir "seed")))
+        (make-directory seed)
+        (monk-test-git seed "init" "-q" "-b" "main")
+        (with-temp-file (concat seed "/f") (insert "1\n"))
+        (monk-test-git seed "add" "f")
+        (monk-test-git seed "commit" "-q" "-m" "one")
+        (monk-test-git seed "remote" "add" "origin" origin)
+        (monk-test-git seed "push" "-q" "origin" "main"))
+      (dolist (clone (list first second))
+        (monk-test-git dir "clone" "-q" origin clone)
+        (monk-test-git clone "remote" "set-url" "origin" url))
+      ;; the probe says yes (a resolver cache would); git says no
+      (cl-letf* (((symbol-function 'monk-network-up-p) (lambda () t))
+                 ((symbol-function 'monk-network-ssh-hostname) #'identity)
+                 ((symbol-function 'monk-network-resolve-p) (lambda (_h) t))
+                 ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
+                 (real-batch (symbol-function 'monk-exec-batch))
+                 ((symbol-function 'monk-exec-batch)
+                  (lambda (machine commands)
+                    (mapcar (lambda (c)
+                              (if (member "ls-remote" c)
+                                  (progn (push c git-calls)
+                                         (monk-exec-create :command c :exit-code 128
+                                                           :output "fatal: unable to access 'https://forge.invalid/arjen/upiv.git/': Could not resolve host: forge.invalid\n"))
+                                (car (funcall real-batch machine (list c)))))
+                            commands))))
+        (let ((run (monk-converge m policy :passes 1)))
+          (should (eq 'skipped (monk-test-status run first)))
+          (should (equal "offline: forge.invalid:443 is not reachable (forge.invalid does not resolve, the command found)"
+                         (monk-result-comment (monk-test-result run first))))
+          ;; both ls-remotes ran in the one batch; the second's own error
+          ;; says the same, and a later resource to the host would not knock
+          (should (eq 'skipped (monk-test-status run second)))
+          (should (equal (monk-result-comment (monk-test-result run first))
+                         (monk-result-comment (monk-test-result run second))))
+          ;; the dependent counts as offline too: the chain behind the host
+          (should (eq 'skipped (monk-test-status run (concat dir "after"))))
+          (should (= 3 (monk-run-offline-count run)))
+          (should (= 0 (monk-run-count run monk-status-failed)))
+          (should (string-match-p "offline: 3" (monk-cli-summary-line run))))
+        ;; kept: green with the comment; fail: the old failure
+        (let* ((monk-offline-policy 'kept)
+               (run (monk-converge m policy :passes 1)))
+          (should (eq 'kept (monk-test-status run first)))
+          (should (string-prefix-p "offline: forge.invalid:443" (monk-result-comment (monk-test-result run first)))))
+        (let* ((monk-offline-policy 'fail)
+               (run (monk-converge m policy :passes 1)))
+          (should (eq 'failed (monk-test-status run first)))
+          (should (string-match-p "Could not resolve host" (monk-result-comment (monk-test-result run first)))))
+        ;; the words alone, outside a run
+        (should (equal "does not resolve" (monk-network-offline-reason "fatal: Could not resolve host: x")))
+        (should (equal "does not answer" (monk-network-offline-reason "curl: (7) Failed to connect to x port 443")))
+        (should-not (monk-network-offline-reason "error: pathspec 'x' did not match"))))))
+
 (ert-deftest monk-test-ssh-agent-discovery ()
   "A live SSH_AUTH_SOCK is kept; a dead one is replaced by what launchctl
 publishes on macOS and the environment is updated for children; with
