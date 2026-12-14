@@ -686,6 +686,35 @@ This is the Salt execution model.  Only dependents skip."
         (should (string-match-p "^\\+two$" (monk-result-diff-text result)))
         (should (equal "one\ntwo\n" (with-temp-buffer (insert-file-contents dst) (buffer-string))))))))
 
+(ert-deftest monk-test-file-replaces-symlink-never-writes-through ()
+  "A `monk-file' on a path that is a symlink replaces the link with a
+regular file; the link's target keeps its content.  Even when the
+target already has the content: a write through the link would change
+a file the resource does not own (a checkout, 2026-12-11)."
+  (monk-test-with-tmpdir dir
+    (let ((target (concat dir "target"))
+          (link (concat dir "link")))
+      (with-temp-file target (insert "same\n"))
+      (make-symbolic-link target link)
+      (let* ((run (monk-test-converge (lambda (_m) (monk-file link :content "same\n" :mode #o755))))
+             (result (monk-test-result run link)))
+        (should (eq 'repaired (monk-result-status result)))
+        (should (equal target (plist-get (monk-result-changes result) :symlink)))
+        (should (string-match-p "replaced symlink" (monk-result-comment result)))
+        (should-not (file-symlink-p link))
+        (should (equal "same\n" (with-temp-buffer (insert-file-contents link) (buffer-string))))
+        (should (= #o755 (logand (file-modes link) #o7777)))
+        (should (equal "same\n" (with-temp-buffer (insert-file-contents target) (buffer-string)))))
+      ;; a second run keeps it
+      (should (eq 'kept (monk-test-status (monk-test-converge (lambda (_m) (monk-file link :content "same\n" :mode #o755))) link)))
+      ;; different content behind the link: still the link goes, the target stays
+      (delete-file link)
+      (make-symbolic-link target link)
+      (let ((run (monk-test-converge (lambda (_m) (monk-file link :content "new\n")))))
+        (should (eq 'repaired (monk-test-status run link)))
+        (should (equal "new\n" (with-temp-buffer (insert-file-contents link) (buffer-string))))
+        (should (equal "same\n" (with-temp-buffer (insert-file-contents target) (buffer-string))))))))
+
 (ert-deftest monk-test-file-content-error-signals-when-neither ()
   "A file with neither content nor source is refused when the policy compiles."
   (monk-test-with-tmpdir dir
@@ -8516,7 +8545,18 @@ brew set alike: neither runs a command, each member gets the reason."
           (should (string-match-p "-f my-fn" text))
           (should (string-match-p (regexp-quote (concat "-l " (shell-quote-argument (concat dir "policy.el")))) text))
           (should (string-match-p "detach-job.log" text))
-          (should (string-match-p "osascript\\|notify-send" text))))
+          (should (string-match-p "osascript\\|notify-send" text))
+          (should-not (string-match-p "^export " text))))
+      ;; the environment a policy registered rides along, set names only
+      (let* ((process-environment (append '("MONK_TEST_SITE=/some where" "MONK_TEST_UNSET") process-environment))
+             (monk-detach-environment-variables '("MONK_TEST_SITE" "MONK_TEST_UNSET" "MONK_TEST_ABSENT"))
+             (script (monk-detach-write "job3" (concat dir "policy.el") 'my-fn))
+             (text (with-temp-buffer (insert-file-contents script) (buffer-string))))
+        (should (string-match-p "^export MONK_TEST_SITE=/some\\\\ where$" text))
+        (should-not (string-match-p "MONK_TEST_UNSET\\|MONK_TEST_ABSENT" text))
+        ;; before the Emacs line, after set -u
+        (should (< (string-search "set -u" text) (string-search "export MONK_TEST_SITE" text)
+                   (string-search "--batch" text))))
       ;; the wait loop releases when the pid dies: a sleep as the "Emacs"
       (skip-unless (executable-find "sh"))
       (let* ((sleeper (start-process "sleeper" nil "sleep" "30"))
@@ -10313,6 +10353,194 @@ on the terminal, records an event per group, and converges after."
         (should (string-match-p "updates: 2" (substring-no-properties (monk-agent--updates-note))))
         (let ((monk-agent-key-binding-functions nil))
           (should (equal '(?g ?p ?P ?q) (mapcar #'car (monk-agent-key-bindings)))))))))
+
+;;;; Rulebook: the shipped policy and its monastery
+
+(ert-deftest monk-test-agent-policy-directories ()
+  "A directory in `monk-agent-policy-directories' is policy-side too:
+a data file loaded from there counts for the stale check, a file
+elsewhere does not, and a directory that does not exist is ignored."
+  (require 'monk-agent)
+  (monk-test-with-tmpdir dir
+    (let* ((real (file-truename dir))
+           (policy-dir (concat real "policy/"))
+           (site-dir (concat real "site/"))
+           (policy-file (concat policy-dir "policy.el"))
+           (site-file (concat site-dir "data.el"))
+           (stray (concat real "stray.el"))
+           (monk-agent-policy-file policy-file)
+           (monk-agent-policy-directories (list site-dir (concat real "missing/")))
+           (load-history load-history))
+      (make-directory policy-dir) (make-directory site-dir)
+      (dolist (f (list policy-file site-file stray))
+        (with-temp-file f (insert ";; -*- lexical-binding: t; -*-\n")))
+      (push (list stray '(provide . monk-test-stray)) load-history)
+      (push (list site-file '(provide . monk-test-data)) load-history)
+      (push (list policy-file '(defun . monk-test--pol)) load-history)
+      (should (equal (list policy-dir site-dir) (monk-agent--policy-directories)))
+      (should (equal (list site-file policy-file) (monk-agent-policy-files))))))
+
+(ert-deftest monk-test-agent-units-environment-and-function ()
+  "The units take a batch entry and an environment: systemd gets
+`Environment=' lines after HOME, launchd gets them beside PATH, and
+the policy fragments pass both through."
+  (require 'monk-agent)
+  (let ((monk-agent-emacs "/usr/bin/emacs")
+        (monk-agent-load-path "/opt/monk/lisp/")
+        (monk-agent-policy-file "/opt/rulebook/rulebook.el"))
+    (let ((unit (monk-agent-service-unit t "rulebook-local-agent" '(("MONASTERY" . "/home/u/monastery")))))
+      (should (string-match-p "ExecStart=.*-f rulebook-local-agent" unit))
+      (should (string-match-p "Environment=HOME=%h\nEnvironment=MONASTERY=/home/u/monastery\n" unit)))
+    ;; no environment, no extra lines
+    (should-not (string-match-p "MONASTERY" (monk-agent-service-unit t)))
+    (let* ((job (monk-agent-launchd-job nil "rulebook-local-agent" '(("MONASTERY" . "/Users/u/monastery"))))
+           (environment (alist-get 'EnvironmentVariables job)))
+      (should (member "rulebook-local-agent" (alist-get 'ProgramArguments job)))
+      (should (equal '(PATH MONASTERY) (mapcar #'car environment)))
+      (should (equal "/Users/u/monastery" (alist-get 'MONASTERY environment))))
+    ;; through the fragments, as a policy compiles them
+    (let* ((m (monk-test-machine))
+           (launchd (car (monk-compile m (lambda (_m)
+                                           (monk-agent-launchd-units :function "rulebook-local-agent"
+                                                                     :environment '(("MONASTERY" . "/m")))))))
+           (plist (oref launchd plist)))
+      (should (equal "/m" (alist-get 'MONASTERY (alist-get 'EnvironmentVariables plist))))
+      (should (member "rulebook-local-agent" (alist-get 'ProgramArguments plist))))
+    (let* ((m (monk-test-machine))
+           (service (seq-find (lambda (r) (equal (oref r name) monk-agent-service-name))
+                              (monk-compile m (lambda (_m)
+                                                (monk-agent-units :user t :function "rulebook-local-agent"
+                                                                  :environment '(("MONASTERY" . "/m"))))))))
+      (should (string-match-p "Environment=MONASTERY=/m" (oref service content)))
+      (should (string-match-p "-f rulebook-local-agent" (oref service content))))))
+
+(defun monk-test--rulebook-directory ()
+  "Return the rulebook directory beside the Monk sources, or nil in a package install."
+  (let ((dir (expand-file-name "../rulebook/" (file-name-directory (locate-library "monk")))))
+    (and (file-exists-p (concat dir "rulebook.el")) dir)))
+
+(defun monk-test--rulebook-child (monastery form)
+  "Load the rulebook in a child Emacs with MONASTERY and evaluate FORM there.
+Return (EXIT-CODE . OUTPUT).  The child, not this session: loading the
+rulebook sets the inventory path, the update settings and the agent's
+policy directories for the whole process."
+  (let ((rulebook (monk-test--rulebook-directory))
+        (process-environment (cons (concat "MONASTERY=" monastery) process-environment)))
+    (with-temp-buffer
+      (let ((code (call-process (expand-file-name invocation-name invocation-directory) nil t nil
+                                "-Q" "--batch"
+                                "-L" (file-name-directory (locate-library "monk"))
+                                "-L" rulebook
+                                "--eval" "(setq monk-log-level nil)"
+                                "-l" "rulebook"
+                                "--eval" form)))
+        (cons code (buffer-string))))))
+
+(defconst monk-test--rulebook-dump-form
+  "(progn
+  (defun monk-test--m (name facts)
+    (let ((m (car (monk-inventory-select name))))
+      (oset m facts (append (list (cons 'nodename name) (cons 'hostname name)) facts))
+      (oset m classes (monk-hard-classes m))
+      m))
+  (defconst monk-test--mac '((kernel . \"Darwin\") (arch . \"arm64\") (os-family . \"Darwin\")
+                             (distribution . \"MacOSX\") (home . \"/Users/u\") (user . \"u\")))
+  (defconst monk-test--deb '((kernel . \"Linux\") (arch . \"x86_64\") (os-family . \"Debian\")
+                             (distribution . \"Debian\") (home . \"/home/u\") (user . \"u\")))
+  (dolist (case (list (list \"laptop\" monk-test--mac) (list \"box\" monk-test--deb)))
+    (dolist (scope '(user sudo))
+      (dolist (r (monk-compile (monk-test--m (car case) (cadr case))
+                               (if (eq scope 'user) #'rulebook-policy/user #'rulebook-policy/sudo)))
+        (princ (format \"%s %s %s %s\\n\" (car case) scope (monk-resource-type r) (oref r name))))))
+  (rulebook-agent-prepare)
+  (princ (format \"policy-dirs %s\\n\" (string-join monk-agent-policy-directories \",\")))
+  (princ (format \"source-dirs %s\\n\" (string-join (monk-agent-source-directories) \",\"))))"
+  "Child form: every resource of both policies on both example machines, one line each;
+then the agent's policy-side and watched directories after `rulebook-agent-prepare'.")
+
+(ert-deftest monk-test-rulebook-example-compiles ()
+  "The shipped rulebook, loaded with the example monastery, compiles both
+policies for both example machines: the leader Mac gets brew, the
+defaults, every clone and the Emacs rebuild watch; the Linux testbed
+gets apt and sysctl under sudo, no leader-only clone, and the
+checkout of the project it tests."
+  (skip-unless (monk-test--rulebook-directory))
+  (let* ((example (expand-file-name "../monastery.example/" (monk-test--rulebook-directory)))
+         (result (monk-test--rulebook-child example monk-test--rulebook-dump-form))
+         (lines (split-string (cdr result) "\n" t)))
+    (should (= 0 (car result)))
+    (dolist (expected '("laptop user directory ~/.ssh"
+                        "laptop user symlink ~/.gitconfig"
+                        "laptop user cron home backup"
+                        "laptop user brew brew packages"
+                        "laptop user osx-default com.apple.finder:QLInlinePreviewMinimumSupportedSize"
+                        "laptop user git ~/dotfiles"
+                        "laptop user git ~/source/notes"
+                        "laptop user checkout ~/src/notes"
+                        "laptop user file ~/.local/share/monk/load-path.el"
+                        "laptop user rulebook-emacs-due emacs rebuild due"
+                        "laptop sudo line-in-file /etc/sudoers#^Defaults env_keep.*SSH_AUTH_SOCK"
+                        "box user git ~/dotfiles"
+                        "box user checkout ~/source/notes"
+                        "box sudo apt debian packages"
+                        "box sudo sysctl net.core.default_qdisc"))
+      (should (member expected lines)))
+    ;; the leader-only clone, brew and the defaults are not for the box
+    (should-not (seq-find (lambda (l) (string-match-p "\\`box .* \\(git ~/source/notes\\|brew \\|osx-default\\)" l)) lines))
+    ;; the user policy never escalates, the sudo policy holds nothing else
+    (should-not (seq-find (lambda (l) (string-match-p "\\` user \\(apt\\|sysctl\\|line-in-file\\) " l)) lines))
+    (should (= 2 (seq-count (lambda (l) (string-prefix-p "laptop sudo line-in-file /etc/sudoers" l)) lines)))
+    ;; the agent watches the monastery and reloads its files when they change
+    (let ((policy (seq-find (lambda (l) (string-prefix-p "policy-dirs " l)) lines))
+          (source (seq-find (lambda (l) (string-prefix-p "source-dirs " l)) lines)))
+      (should (member example (split-string (substring policy 12) ",")))
+      (should (member (file-truename example) (split-string (substring source 12) ","))))))
+
+(ert-deftest monk-test-rulebook-monastery-rules-and-files-win ()
+  "A monastery's rules/NAME.el replaces the shipped rule of that name, a
+rule of its own is found, and its files/ is searched before the
+rulebook's.  A missing monastery is an error that names the variable."
+  (skip-unless (monk-test--rulebook-directory))
+  (monk-test-with-tmpdir dir
+    (let* ((example (expand-file-name "../monastery.example/" (monk-test--rulebook-directory)))
+           (monastery (concat dir "monastery/")))
+      (copy-directory example monastery nil t t)
+      (make-directory (concat monastery "rules/") t)
+      (make-directory (concat monastery "files/") t)
+      ;; the shipped dotfiles rule is shadowed; a private rule adds one file
+      (with-temp-file (concat monastery "rules/dotfiles.el")
+        (insert ";; -*- lexical-binding: t; -*-\n(require 'rulebook)\n"
+                "(defun rule-dotfiles (_m) (monk-file \"~/private-marker\" :content \"x\"))\n"
+                "(provide 'rule-dotfiles)\n"))
+      (with-temp-file (concat monastery "rules/mine.el")
+        (insert ";; -*- lexical-binding: t; -*-\n(require 'rulebook)\n"
+                "(defun rule-mine-sudo (_m) (monk-file \"/etc/mine\" :content \"y\" :sudo t))\n"
+                "(provide 'rule-mine)\n"))
+      (with-temp-file (concat monastery "files/monk-status.1h.sh") (insert "#!/bin/sh\n"))
+      (with-temp-file (concat monastery "monastery.el")
+        (insert ";; -*- lexical-binding: t; -*-\n(setq monastery-rules '(dotfiles mine))\n"))
+      (let* ((result (monk-test--rulebook-child
+                      monastery
+                      (concat "(progn " monk-test--rulebook-dump-form
+                              " (princ (format \"status-file %s\\n\" (rulebook-file \"monk-status.1h.sh\")))"
+                              " (princ (format \"agent-file %s\\n\" (rulebook-file \"ssh-agent-launchd.sh\"))))")))
+             (lines (split-string (cdr result) "\n" t)))
+        (should (= 0 (car result)))
+        (should (member "laptop user file ~/private-marker" lines))
+        (should (member "box sudo file /etc/mine" lines))
+        (should-not (seq-find (lambda (l) (string-match-p "symlink ~/.gitconfig" l)) lines))
+        (should (member (concat "status-file " monastery "files/monk-status.1h.sh") lines))
+        (should (member (concat "agent-file " (monk-test--rulebook-directory) "files/ssh-agent-launchd.sh") lines)))
+      ;; a rule that is nowhere
+      (with-temp-file (concat monastery "monastery.el")
+        (insert ";; -*- lexical-binding: t; -*-\n(setq monastery-rules '(nowhere))\n"))
+      (let ((result (monk-test--rulebook-child monastery "(princ \"loaded\")")))
+        (should-not (= 0 (car result)))
+        (should (string-match-p "no rule called nowhere" (cdr result))))
+      ;; no monastery at all
+      (let ((result (monk-test--rulebook-child (concat dir "none/") "(princ \"loaded\")")))
+        (should-not (= 0 (car result)))
+        (should (string-match-p "no monastery at .*MONASTERY" (cdr result)))))))
 
 (provide 'monk-test)
 ;;; monk-test.el ends here

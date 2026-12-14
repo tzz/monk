@@ -65,6 +65,14 @@ copy exists elsewhere, for example `/usr/bin/emacs'."
 When the time is up it goes on regardless and says so in the log."
   :type 'natnum)
 
+(defcustom monk-detach-environment-variables nil
+  "Environment variables the script carries, by name.
+Each one set in this Emacs when the script is written is exported in
+the script with that value, so a run from a shell later sees what the
+session saw: the directory a policy reads its data from, a force flag.
+A policy adds its own names when it loads."
+  :type '(repeat string))
+
 (defconst monk-detach-script-name "detach-%s.sh"
   "Script file name under the Monk state directory; %s is the job name.")
 
@@ -131,11 +139,18 @@ exists, so the script never fails on the notification."
           (shell-quote-argument (format "display notification %S with title %S" text title))
           (shell-quote-argument title) (shell-quote-argument text)))
 
+(defun monk-detach--environment-lines ()
+  "Return `export' lines for `monk-detach-environment-variables' set in this Emacs."
+  (mapconcat (lambda (name)
+               (let ((value (getenv name)))
+                 (if value (format "export %s=%s\n" name (shell-quote-argument value)) "")))
+             monk-detach-environment-variables ""))
+
 (defun monk-detach-script (name policy-file function &optional wait-pid)
   "Return the text of the one-shot script for job NAME.
 The script runs POLICY-FILE's FUNCTION in a batch Emacs with this
-load path, after waiting for WAIT-PID to exit, logging to the job's
-log.  It is plain POSIX shell."
+load path and `monk-detach-environment-variables', after waiting for
+WAIT-PID to exit, logging to the job's log.  It is plain POSIX shell."
   (let ((log (monk-detach-log-path name))
         (emacs (monk-detach--emacs-binary))
         (load-dirs (seq-uniq (delq nil (mapcar (lambda (lib)
@@ -146,6 +161,7 @@ log.  It is plain POSIX shell."
      "#!/bin/sh\n"
      (format "# Monk detached job %s, written %s.  Safe to run again.\n" name (format-time-string "%F %T"))
      "set -u\n"
+     (monk-detach--environment-lines)
      (format "LOG=%s\n" (shell-quote-argument log))
      (format "WAIT_PID=%s\n" (or wait-pid 0))
      (format "echo \"== %s $(date '+%%F %%T') start (waiting for pid $WAIT_PID)\" >> \"$LOG\"\n" name)

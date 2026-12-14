@@ -1,0 +1,7 @@
+{
+  "servers": {
+    "hosts": {
+      "box": {"ansible_host": "box.example.net", "testbed": true}
+    }
+  }
+}

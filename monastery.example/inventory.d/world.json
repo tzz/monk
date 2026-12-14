@@ -1,0 +1,6 @@
+{
+  "world": {
+    "vars": {"mine": true},
+    "children": {"macs": {}, "servers": {}}
+  }
+}

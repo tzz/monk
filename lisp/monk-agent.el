@@ -202,6 +202,14 @@ Nil means the directory of this file at install time."
   "Policy file the units load.  Nil means `load-file-name' at install time."
   :type '(choice (const nil) file))
 
+(defcustom monk-agent-policy-directories nil
+  "Directories besides the policy file's own that hold policy-side files.
+A policy that reads its data from somewhere else, a site directory
+the policy file names, adds that directory here when it loads, so an
+edit there is seen by the source watch and reloaded before the next
+converge, as an edit beside the policy file is."
+  :type '(repeat directory))
+
 (defcustom monk-agent-etcd nil
   "When non-nil, also publish runs and presence to etcd at `monk-etcd-url'.
 The ledger stays the source of truth; etcd is for a fleet view.  A
@@ -410,14 +418,16 @@ For a converge started by a signal or a source edit.")
 
 (defun monk-agent-source-directories ()
   "Return the directories the source watch covers.
-Monk's Lisp directory and the policy file's directory."
+Monk's Lisp directory, the policy file's directory, and
+`monk-agent-policy-directories'."
   ;; Real paths: the tree is often reached through a symlink
   ;; (~/source/emacs/monk -> ~/ai_workspace/source/monk), and FSEvents
   ;; reports under the real directory while kqueue watches the inode.
   (delete-dups
    (mapcar #'file-truename
-           (delq nil (list (let ((f (locate-library "monk"))) (and f (file-name-directory f)))
-                           (and monk-agent-policy-file (file-name-directory monk-agent-policy-file)))))))
+           (delq nil (append (list (let ((f (locate-library "monk"))) (and f (file-name-directory f)))
+                                   (and monk-agent-policy-file (file-name-directory monk-agent-policy-file)))
+                             (seq-filter #'file-directory-p monk-agent-policy-directories))))))
 
 (defun monk-agent--source-event (event)
   "Handle filenotify EVENT under a source directory.
@@ -703,25 +713,35 @@ it required, such as a site file with the resource lists.  Filled by
   (and monk-agent-policy-file
        (file-name-as-directory (file-truename (file-name-directory monk-agent-policy-file)))))
 
+(defun monk-agent--policy-directories ()
+  "Return the real directories policy-side files live under.
+The policy file's own and `monk-agent-policy-directories', those that
+exist."
+  (delete-dups
+   (delq nil (cons (monk-agent--policy-directory)
+                   (mapcar (lambda (dir) (and (file-directory-p dir)
+                                              (file-name-as-directory (file-truename dir))))
+                           monk-agent-policy-directories)))))
+
 (defun monk-agent-policy-files ()
   "Return every loaded policy-side file, in the order they first loaded.
 A file counts when `load-history' has it, it is a `.el' (or the `.el'
 beside the `.elc' that loaded), it sits under the policy file's
-directory, and it is not one of `monk-libraries'.  The order is the
-reload order: a site file the policy `require's finished loading
-before the policy file did, so it comes first and the policy sees
-its new definitions."
-  (let* ((directory (monk-agent--policy-directory))
+directory or one of `monk-agent-policy-directories', and it is not
+one of `monk-libraries'.  The order is the reload order: a site file
+the policy `require's finished loading before the policy file did,
+so it comes first and the policy sees its new definitions."
+  (let* ((directories (monk-agent--policy-directories))
          (library-names (mapcar #'symbol-name monk-libraries))
          (found nil))
-    (when directory
+    (when directories
       (dolist (entry load-history)
         (let ((file (car entry)))
           (when (stringp file)
             (let* ((source (concat (file-name-sans-extension file) ".el"))
                    (real (and (file-exists-p source) (file-truename source))))
               (when (and real
-                         (string-prefix-p directory real)
+                         (seq-some (lambda (dir) (string-prefix-p dir real)) directories)
                          (not (member (file-name-base real) library-names))
                          (not (member real found)))
                 (push real found))))))
@@ -1224,19 +1244,26 @@ is already recorded."
           (shell-quote-argument (or monk-agent-policy-file load-file-name ""))
           function))
 
-(defun monk-agent-service-unit (&optional user)
-  "Return the text of monk-agent.service.  With USER, a user instance."
+(defun monk-agent--environment-lines (environment)
+  "Return systemd `Environment=' lines for ENVIRONMENT, an alist of (NAME . VALUE)."
+  (mapconcat (lambda (pair) (format "Environment=%s=%s\n" (car pair) (cdr pair))) environment ""))
+
+(defun monk-agent-service-unit (&optional user function environment)
+  "Return the text of monk-agent.service.  With USER, a user instance.
+FUNCTION is the batch entry the loop runs, default `monk-agent-main'.
+ENVIRONMENT is an alist of (NAME . VALUE) the service gets, after HOME."
   (concat "[Unit]\n"
           "Description=Monk standalone agent\n"
           "Documentation=https://github.com/tzz/monk\n"
           (if user "" "After=network-online.target\nWants=network-online.target\n")
           "\n[Service]\n"
           "Type=simple\n"
-          "ExecStart=" (monk-agent--exec-start "monk-agent-main") "\n"
+          "ExecStart=" (monk-agent--exec-start (or function "monk-agent-main")) "\n"
           "Restart=on-failure\n"
           "RestartSec=10\n"
           (if user "" "StateDirectory=monk\nRuntimeDirectory=monk\n")
           "Environment=HOME=" (if user "%h" "/root") "\n"
+          (monk-agent--environment-lines environment)
           "KillSignal=SIGTERM\n"
           "TimeoutStopSec=30\n"
           "\n[Install]\n"
@@ -1267,12 +1294,13 @@ is already recorded."
           "StandardError=journal\n"
           "TimeoutStartSec=600\n"))
 
-(defun monk-agent-launchd-job (&optional policy-file function)
+(defun monk-agent-launchd-job (&optional policy-file function environment)
   "Return the launchd job alist that runs FUNCTION from POLICY-FILE.
 FUNCTION defaults to `monk-agent-main'; a policy file can offer its
-own batch entry (one that picks the policy by host).  KeepAlive
-restarts the loop when it exits; ThrottleInterval keeps a crash loop
-from spinning.  Output goes under the Monk state directory."
+own batch entry (one that picks the policy by host).  ENVIRONMENT, an
+alist of (NAME . VALUE), joins PATH in the job's environment.
+KeepAlive restarts the loop when it exits; ThrottleInterval keeps a
+crash loop from spinning.  Output goes under the Monk state directory."
   (let* ((policy (or policy-file monk-agent-policy-file load-file-name ""))
          (function (if function (format "%s" function) "monk-agent-main"))
          (log (expand-file-name "agent.log" (if (fboundp 'monk-home-directory)
@@ -1291,29 +1319,36 @@ from spinning.  Output goes under the Monk state directory."
           (cons 'StandardOutPath log)
           (cons 'StandardErrorPath log)
           (cons 'EnvironmentVariables
-                (list (cons 'PATH "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"))))))
+                (cons (cons 'PATH "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+                      (mapcar (lambda (pair) (cons (intern (format "%s" (car pair))) (cdr pair)))
+                              environment))))))
 
 (defun monk-agent-launchd-units (&rest args)
   "Policy fragment: install and load the agent as a launchd user agent.
 The macOS counterpart of `monk-agent-units'.  ARGS: :policy-file,
-:function (the batch entry, default `monk-agent-main'), and common
-keys.  Call inside a policy.  The agent serves its local socket from
-inside the loop, so `monk-connect' works on launchd too."
+:function (the batch entry, default `monk-agent-main'), :environment
+(an alist of (NAME . VALUE) for the job), and common keys.  Call
+inside a policy.  The agent serves its local socket from inside the
+loop, so `monk-connect' works on launchd too."
   (apply #'monk-launchd monk-agent-launchd-label
-         :plist (monk-agent-launchd-job (plist-get args :policy-file) (plist-get args :function))
+         :plist (monk-agent-launchd-job (plist-get args :policy-file) (plist-get args :function)
+                                        (plist-get args :environment))
          :loaded t
          (monk--common-initargs args)))
 
 (defun monk-agent-units (&rest args)
   "Policy fragment: install and enable the agent units on this machine.
 ARGS: :user t for a user instance, :socket nil to skip the query
-endpoint, and common keys.  Call inside a policy."
+endpoint, :function (the batch entry the loop runs, default
+`monk-agent-main'), :environment (an alist of (NAME . VALUE) the
+service gets), and common keys.  Call inside a policy."
   (let* ((user (plist-get args :user))
          (socket (if (plist-member args :socket) (plist-get args :socket) t))
          (dir (if user monk-systemd-user-unit-directory monk-systemd-unit-directory))
          (sudo (not user)))
     (monk-systemd-unit monk-agent-service-name
-                       :content (monk-agent-service-unit user)
+                       :content (monk-agent-service-unit user (plist-get args :function)
+                                                         (plist-get args :environment))
                        :enabled t :started t :user-unit user :sudo sudo)
     (when socket
       (monk-file (concat dir monk-agent-template-name)

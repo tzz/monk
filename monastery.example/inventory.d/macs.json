@@ -1,0 +1,7 @@
+{
+  "macs": {
+    "hosts": {
+      "laptop": {"leader": true, "development": true}
+    }
+  }
+}
