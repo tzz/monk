@@ -267,7 +267,7 @@ Return the file."
       (error "Rulebook: no rule called %s under %s or %s" name
              (abbreviate-file-name (rulebook-monastery-directory)) (abbreviate-file-name rulebook-directory)))
     (load file nil t)
-    (unless (or (rulebook-rule-function name 'user) (rulebook-rule-function name 'sudo))
+    (unless (rulebook-rule-loaded-p name)
       (error "Rulebook: %s defines neither rule-%s nor rule-%s-sudo" (abbreviate-file-name file) name name))
     file))
 
@@ -275,10 +275,20 @@ Return the file."
   "Load every rule in `monastery-rules'.  Return their files, in order."
   (mapcar #'rulebook-load-rule monastery-rules))
 
+(defun rulebook-rule-loaded-p (name)
+  "Return non-nil when rule NAME has a function for either scope."
+  (or (rulebook-rule-function name 'user) (rulebook-rule-function name 'sudo)))
+
 (defun rulebook-run-rules (machine scope)
   "Call the SCOPE function of every rule in force for MACHINE, in order.
-Inside a policy.  A rule with no function for SCOPE is passed over."
+Inside a policy.  A rule with no function for SCOPE is passed over.
+A rule with no function at all is loaded first: `monastery-rules' can
+gain a name while the agent runs, and the agent's stale check reloads
+only files it saw load before, so the first compile that meets the
+name loads the file, which puts it under that check from then on."
   (dolist (name monastery-rules)
+    (unless (rulebook-rule-loaded-p name)
+      (rulebook-load-rule name))
     (let ((function (rulebook-rule-function name scope)))
       (when function
         (funcall function machine)))))
