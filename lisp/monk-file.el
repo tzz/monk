@@ -311,6 +311,12 @@ The watcher wants both, so that a replaced target re-checks the link."
          (desired (monk--file-desired-content r))
          (current (monk-file-read m (oref r name) (oref r sudo)))
          (changes nil))
+    ;; A symlink where the file belongs is replaced, whatever it points
+    ;; at: a write through the link would change the link's target, a
+    ;; file this resource does not own (a checkout, say).  Puppet's
+    ;; rule for `ensure => file'.
+    (when (file-symlink-p full)
+      (setq changes (plist-put changes :symlink (file-symlink-p full))))
     (cond
      ((null current)
       (setq changes (plist-put changes :create t)))
@@ -349,11 +355,17 @@ The watcher wants both, so that a replaced target re-checks the link."
 
 (cl-defmethod monk-repair ((r monk-file-resource) (m monk-machine) changes)
   (let ((notes nil))
-    (when (or (plist-get changes :create) (plist-get changes :content))
+    (when (plist-get changes :symlink)
+      ;; the link itself, never its target
+      (delete-file (monk-machine-path m (oref r name) (oref r sudo)))
+      (push (format "replaced symlink to %s" (plist-get changes :symlink)) notes))
+    (when (or (plist-get changes :create) (plist-get changes :content) (plist-get changes :symlink))
       (monk-file-write m (oref r name) (monk--file-desired-content r) (oref r sudo)
                        (or (oref r mode)
-                           (and (plist-get changes :create) monk-file-default-mode)))
-      (push (if (plist-get changes :create) "created" "content") notes))
+                           (and (or (plist-get changes :create) (plist-get changes :symlink))
+                                monk-file-default-mode)))
+      (unless (plist-get changes :symlink)
+        (push (if (plist-get changes :create) "created" "content") notes)))
     (when (plist-get changes :mode)
       (set-file-modes (monk-machine-path m (oref r name) (oref r sudo)) (oref r mode))
       (push (format "mode %s" (monk--mode-string (oref r mode))) notes))
