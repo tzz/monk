@@ -10523,14 +10523,27 @@ rulebook's.  A missing monastery is an error that names the variable."
                       monastery
                       (concat "(progn " monk-test--rulebook-dump-form
                               " (princ (format \"status-file %s\\n\" (rulebook-file \"monk-status.1h.sh\")))"
-                              " (princ (format \"agent-file %s\\n\" (rulebook-file \"ssh-agent-launchd.sh\"))))")))
+                              " (princ (format \"agent-file %s\\n\" (rulebook-file \"ssh-agent-launchd.sh\")))"
+                              ;; a rule added after the load, as an edit under a running
+                              ;; agent adds one: the next compile loads it, and the file
+                              ;; is policy-side from then on
+                              " (with-temp-file (concat (rulebook-monastery-directory) \"rules/late.el\")"
+                              "   (insert \";; -*- lexical-binding: t; -*-\\n(require 'rulebook)\\n\""
+                              "           \"(defun rule-late (_m) (monk-file \\\"~/late-marker\\\" :content \\\"z\\\"))\\n(provide 'rule-late)\\n\"))"
+                              " (setq monastery-rules (append monastery-rules '(late)))"
+                              " (dolist (r (monk-compile (monk-test--m \"laptop\" monk-test--mac) #'rulebook-policy/user))"
+                              "   (princ (format \"late %s %s\\n\" (monk-resource-type r) (oref r name))))"
+                              " (princ (format \"late-loaded %s\\n\" (and (member (file-truename (concat (rulebook-monastery-directory) \"rules/late.el\")) (monk-agent-policy-files)) t))))")))
              (lines (split-string (cdr result) "\n" t)))
         (should (= 0 (car result)))
         (should (member "laptop user file ~/private-marker" lines))
         (should (member "box sudo file /etc/mine" lines))
         (should-not (seq-find (lambda (l) (string-match-p "symlink ~/.gitconfig" l)) lines))
         (should (member (concat "status-file " monastery "files/monk-status.1h.sh") lines))
-        (should (member (concat "agent-file " (monk-test--rulebook-directory) "files/ssh-agent-launchd.sh") lines)))
+        (should (member (concat "agent-file " (monk-test--rulebook-directory) "files/ssh-agent-launchd.sh") lines))
+        (should (member "late file ~/late-marker" lines))
+        (should (member "late file ~/private-marker" lines))
+        (should (member "late-loaded t" lines)))
       ;; a rule that is nowhere
       (with-temp-file (concat monastery "monastery.el")
         (insert ";; -*- lexical-binding: t; -*-\n(setq monastery-rules '(nowhere))\n"))
