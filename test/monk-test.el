@@ -1185,6 +1185,69 @@ ref') prunes origin and fetches again; other fetch failures propagate."
       (let ((run (monk-test-converge (lambda (_m) (monk-git clone origin :branch "main" :update nil)))))
         (should (eq 'kept (monk-test-status run clone)))))))
 
+(ert-deftest monk-test-git-submodules-follow-the-pointer ()
+  "With :submodules t a clone brings its submodules, a fast-forward that
+moves a pointer moves the submodule with it, and a submodule that was
+deinitialized by hand comes back; without the keyword nothing of that
+happens.  A site data directory as a submodule of the dotfiles
+repository is the case."
+  (skip-unless (executable-find "git"))
+  (monk-test-with-tmpdir dir
+    (let ((sub (concat dir "sub"))
+          (parent (concat dir "parent"))
+          (clone (concat dir "clone"))
+          (plain (concat dir "plain"))
+          ;; recent git refuses file:// submodules unless told
+          (process-environment (append '("GIT_CONFIG_COUNT=1" "GIT_CONFIG_KEY_0=protocol.file.allow"
+                                         "GIT_CONFIG_VALUE_0=always")
+                                       monk-test-git-identity process-environment)))
+      (cl-flet ((commit-in (repo file text message)
+                  (with-temp-file (expand-file-name file repo) (insert text))
+                  (monk-test-git repo "add" file)
+                  (monk-test-git repo "commit" "-q" "-m" message))
+                (sub-head (checkout)
+                  (string-trim (monk-test-git (expand-file-name "data" checkout) "rev-parse" "HEAD"))))
+        (make-directory sub) (make-directory parent)
+        (monk-test-git sub "init" "-q" "-b" "main")
+        (commit-in sub "s" "1" "sub one")
+        (monk-test-git parent "init" "-q" "-b" "main")
+        (commit-in parent "p" "1" "parent one")
+        (monk-test-git parent "submodule" "add" "-q" sub "data")
+        (monk-test-git parent "commit" "-q" "-m" "add data")
+        (let ((first (string-trim (monk-test-git sub "rev-parse" "HEAD"))))
+          ;; a clone with the keyword has the submodule at the pointer
+          (let* ((run (monk-test-converge (lambda (_m) (monk-git clone parent :branch "main" :submodules t))))
+                 (comment (monk-result-comment (monk-test-result run clone))))
+            (should (eq 'repaired (monk-test-status run clone)))
+            (should (string-match-p "\\`cloned, submodules data at [0-9a-f]\\{8\\}\\'" comment))
+            (should (equal first (sub-head clone))))
+          (should (eq 'kept (monk-test-status (monk-test-converge (lambda (_m) (monk-git clone parent :branch "main" :submodules t))) clone)))
+          ;; a clone without it has an empty submodule directory and stays kept
+          (monk-test-converge (lambda (_m) (monk-git plain parent :branch "main")))
+          (should-not (file-exists-p (expand-file-name "data/s" plain)))
+          (should (eq 'kept (monk-test-status (monk-test-converge (lambda (_m) (monk-git plain parent :branch "main"))) plain)))
+          ;; the pointer moves: the fast-forward carries the submodule along
+          (commit-in sub "s" "2" "sub two")
+          (let ((second (string-trim (monk-test-git sub "rev-parse" "HEAD"))))
+            (monk-test-git (expand-file-name "data" parent) "pull" "-q" "--ff-only")
+            (monk-test-git parent "commit" "-q" "-am" "move data")
+            (let* ((run (monk-test-converge (lambda (_m) (monk-git clone parent :branch "main" :submodules t))))
+                   (result (monk-test-result run clone)))
+              (should (eq 'repaired (monk-result-status result)))
+              (should (plist-get (monk-result-changes result) :behind))
+              (should (string-match-p "fast-forwarded to .*, submodules data at [0-9a-f]\\{8\\}" (monk-result-comment result)))
+              (should (equal second (sub-head clone))))
+            ;; deinitialized by hand: the check names it, the repair brings it back
+            (monk-test-git clone "submodule" "deinit" "-q" "-f" "data")
+            (let* ((run (monk-test-converge (lambda (_m) (monk-git clone parent :branch "main" :submodules t))))
+                   (result (monk-test-result run clone)))
+              (should (eq 'repaired (monk-result-status result)))
+              (should (equal '("data") (plist-get (monk-result-changes result) :submodules)))
+              (should-not (plist-get (monk-result-changes result) :behind))
+              (should (equal "submodules data at " (substring (monk-result-comment result) 0 19)))
+              (should (equal second (sub-head clone))))
+            (should (eq 'kept (monk-test-status (monk-test-converge (lambda (_m) (monk-git clone parent :branch "main" :submodules t))) clone)))))))))
+
 ;;;; Development and testbed checkouts: monk-dev
 
 (defconst monk-test-git-identity

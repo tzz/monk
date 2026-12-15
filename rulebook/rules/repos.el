@@ -20,7 +20,8 @@
 (defvar monastery-repos nil
   "Clones kept fast-forwarded: (DIR REPO . PLIST) entries.
 DIR is relative to `~/'.  PLIST keys: :all, :only CLASSES, :except
-CLASSES (a class or a list), :branch.")
+CLASSES (a class or a list), :branch, :submodules t to keep the
+submodules checked out at the recorded commits.")
 
 (defun rule-repos-on-p (machine plist)
   "Return non-nil when the entry with PLIST is checked out on MACHINE."
@@ -36,7 +37,8 @@ CLASSES (a class or a list), :branch.")
   (pcase-dolist (`(,dir ,repo . ,plist) monastery-repos)
     (when (rule-repos-on-p m plist)
       (monk-git (concat "~/" dir) (rulebook-repo-url m repo)
-                :branch (plist-get plist :branch)))))
+                :branch (plist-get plist :branch)
+                :submodules (plist-get plist :submodules)))))
 
 (provide 'rule-repos)
 ;;; repos.el ends here
