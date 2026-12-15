@@ -255,7 +255,7 @@ System resources in `monk-system.el`:
 | Constructor | Purpose |
 |---|---|
 | `(monk-cron NAME SCHEDULE JOB &key user state)` | Crontab entry marked by a `#Monk: NAME` comment. |
-| `(monk-git PATH REPO &key branch update)` | Clone, checkout branch, fast-forward. The check uses `git ls-remote`, so it reads the network but does not touch the checkout. |
+| `(monk-git PATH REPO &key branch update submodules)` | Clone, checkout branch, fast-forward. The check uses `git ls-remote`, so it reads the network but does not touch the checkout. With `:submodules t`, `git submodule status` is part of the check and `git submodule update --init --recursive` follows every clone, branch switch and fast-forward, so a submodule whose pointer moved, or one never initialized, comes to the recorded commit; `submodule.recurse` need not be set on the machine. |
 | `(monk-checkout PATH REPO &key branch project worktree-of after pull push load-path)` | A `monk-git` that is somebody's working copy (`monk-dev.el`): a dirty tree or a foreign branch is skipped and named, local commits are rebased, a conflict aborts; `:after` commands run when HEAD moved; see Development and testbed checkouts. |
 | `(monk-user-group USER GROUP)` | Supplementary group membership. |
 | `(monk-sysctl NAME VALUE)` | Live value and a line in `/etc/sysctl.d/90-monk.conf`. |

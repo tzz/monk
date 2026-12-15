@@ -160,7 +160,10 @@ treating them as disabled would repair forever.")
            :documentation "Branch to check out.  Nil means `monk-git-default-branch'.")
    (update :initarg :update
            :initform t
-           :documentation "When non-nil, fast-forward an existing checkout on each run."))
+           :documentation "When non-nil, fast-forward an existing checkout on each run.")
+   (submodules :initarg :submodules
+               :initform nil
+               :documentation "When non-nil, keep the submodules checked out at the recorded commits."))
   "A git checkout at NAME from REPO.")
 
 (defun monk--git-in (directory &rest args)
@@ -266,6 +269,50 @@ A clone has a `.git' directory; a worktree has a `.git' file that
 names its repository.  Both answer to git."
   (file-exists-p (expand-file-name ".git" full)))
 
+(defconst monk-git-submodule-stale-regexp "\\`[-+U]"
+  "The first column of a `git submodule status' line off its pointer.
+`-' is not initialized, `+' is at another commit, `U' has conflicts.")
+
+(defun monk--git-stale-submodules (resource machine)
+  "Return the submodule paths of RESOURCE on MACHINE that left their pointer.
+Nil when every one is at the recorded commit, or the checkout has none."
+  (delq nil
+        (mapcar (lambda (line)
+                  (and (string-match-p monk-git-submodule-stale-regexp line)
+                       (string-match "\\`.[0-9a-f]+ \\([^ ]+\\)" line)
+                       (match-string 1 line)))
+                (split-string (monk--git resource machine "submodule" "status" "--recursive") "\n" t))))
+
+(defun monk--git-update-submodules (resource machine)
+  "Check the submodules of RESOURCE on MACHINE out at the recorded commits.
+Initializes the ones that are not yet.  Return a note naming what
+moved, or nil when nothing did."
+  (let ((moved nil))
+    (dolist (line (split-string (monk--git resource machine "submodule" "update" "--init" "--recursive") "\n" t))
+      (when (string-match "\\`Submodule path '\\([^']+\\)': checked out '\\([0-9a-f]+\\)'" line)
+        (push (format "%s at %s" (match-string 1 line) (substring (match-string 2 line) 0 8)) moved)))
+    (and moved (concat "submodules " (string-join (nreverse moved) ", ")))))
+
+(defun monk--git-submodule-changes (resource machine changes)
+  "Add :submodules to CHANGES when RESOURCE keeps them and some are stale.
+Stale as `monk--git-stale-submodules' sees them on MACHINE."
+  (if (oref resource submodules)
+      (let ((stale (monk--git-stale-submodules resource machine)))
+        (if stale (plist-put changes :submodules stale) changes))
+    changes))
+
+(defun monk--git-repair-submodules (resource machine changes notes)
+  "Update the submodules of RESOURCE on MACHINE after a repair for CHANGES.
+Any step that can move the recorded pointers, or stale submodules
+seen by the check, brings them to the pointers.  Return NOTES with the
+submodule note added."
+  (if (and (oref resource submodules)
+           (or (plist-get changes :clone) (plist-get changes :checkout)
+               (plist-get changes :behind) (plist-get changes :submodules)))
+      (let ((note (monk--git-update-submodules resource machine)))
+        (if note (cons note notes) notes))
+    notes))
+
 (cl-defmethod monk-check ((r monk-git-resource) (m monk-machine))
   (let ((full (monk-machine-path m (oref r name) (oref r sudo)))
         (branch (or (oref r branch) monk-git-default-branch)))
@@ -293,7 +340,7 @@ names its repository.  Both answer to git."
             ;; nothing to compare, leave the checkout alone
             (when (and remote-head (not (equal remote-head local-head)))
               (setq changes (plist-put changes :behind remote-head)))))
-        changes)))))
+        (monk--git-submodule-changes r m changes))))))
 
 (cl-defmethod monk-repair ((r monk-git-resource) (m monk-machine) changes)
   (let ((full (monk-machine-path m (oref r name) (oref r sudo)))
@@ -320,7 +367,7 @@ names its repository.  Both answer to git."
       (push (format "fast-forwarded to %s"
                     (monk--git-describe-commit r m (plist-get changes :behind)))
             notes))
-    (string-join (nreverse notes) ", ")))
+    (string-join (nreverse (monk--git-repair-submodules r m changes notes)) ", ")))
 
 ;; Parallel checkouts.  The slow part of a git resource is the network:
 ;; `ls-remote' in the check, `fetch' in the repair.  Both are one
@@ -375,7 +422,7 @@ The local state is read again here, after the batch."
         (setq changes (plist-put changes :checkout (list current-branch branch))))
       (when (and remote-head (not (equal remote-head local-head)))
         (setq changes (plist-put changes :behind remote-head)))
-      changes)))
+      (monk--git-submodule-changes r m changes))))
 
 (cl-defmethod monk-repair-prepare ((r monk-git-resource) (m monk-machine) changes)
   "The `fetch' of R on M when CHANGES say it is behind.
@@ -404,7 +451,7 @@ again first."
       (push (format "checked out %s" branch) notes))
     (monk--git r m "merge" "--quiet" "--ff-only" (format "origin/%s" branch))
     (push (format "fast-forwarded to %s" (monk--git-describe-commit r m (plist-get changes :behind))) notes)
-    (string-join (nreverse notes) ", ")))
+    (string-join (nreverse (monk--git-repair-submodules r m changes notes)) ", ")))
 
 (cl-defmethod monk-resource-paths ((r monk-git-resource))
   "Return the .git directory of R only.
@@ -416,7 +463,8 @@ Watching the whole checkout would fire on every edit inside it."
   ((path :type path :doc "The checkout directory.")
    (repo :type string :doc "Remote URL."))
   ((branch :type string :doc "Branch to check out; default `monk-git-default-branch'.")
-   (update :type boolean :default t :doc "Fast-forward an existing checkout on each run.")))
+   (update :type boolean :default t :doc "Fast-forward an existing checkout on each run.")
+   (submodules :type boolean :doc "Keep the submodules initialized and at the recorded commits.")))
 
 ;;;; user-group
 
