@@ -1183,7 +1183,75 @@ ref') prunes origin and fetches again; other fetch failures propagate."
         (should (string-match-p "\\`[0-9a-f]\\{40\\}\\'"
                                 (plist-get (monk-result-changes (monk-test-result run clone)) :behind))))
       (let ((run (monk-test-converge (lambda (_m) (monk-git clone origin :branch "main" :update nil)))))
-        (should (eq 'kept (monk-test-status run clone)))))))
+        (should (eq 'kept (monk-test-status run clone))))
+      ;; the policy moves to a branch the remote gained after the clone
+      ;; (a master to main rename): the fetch comes before the switch,
+      ;; so the branch exists locally when checkout asks for it
+      (let ((default-directory origin))
+        (call-process "git" nil nil nil "branch" "-m" "main" "main2")
+        (with-temp-file "f" (insert "3"))
+        (call-process "git" nil nil nil "commit" "-q" "-am" "three"))
+      (let* ((run (monk-test-converge (lambda (_m) (monk-git clone origin :branch "main2"))))
+             (result (monk-test-result run clone)))
+        (should (eq 'repaired (monk-result-status result)))
+        (should (equal '("main" "main2") (plist-get (monk-result-changes result) :checkout)))
+        (should (string-match-p "\\`checked out main2, fast-forwarded to " (monk-result-comment result)))
+        (should (equal "main2" (monk-test-git clone "rev-parse" "--abbrev-ref" "HEAD")))
+        (should (equal "3" (with-temp-buffer (insert-file-contents (concat clone "/f")) (buffer-string)))))
+      (should (eq 'kept (monk-test-status (monk-test-converge (lambda (_m) (monk-git clone origin :branch "main2"))) clone))))))
+
+(ert-deftest monk-test-git-follows-remote-default-branch ()
+  "Without :branch a checkout follows the remote's default branch: the
+clone takes it, a rename on the remote moves the checkout and its
+recorded origin/HEAD, a check without network agrees with the record,
+and a later commit fast-forwards with no switch.  The master to main
+rename of a repository every machine clones is the case."
+  (skip-unless (executable-find "git"))
+  (let ((sha (make-string 40 ?a)))
+    (should (equal (cons "main" sha)
+                   (monk--git-remote-default (format "Welcome banner\nref: refs/heads/main\tHEAD\n%s\tHEAD\n" sha))))
+    (should-not (monk--git-remote-default (format "%s\tHEAD\n" sha)))
+    (should (equal "checkout trunk → main" (monk-describe-changes '(:checkout ("trunk" "main") :branch "main")))))
+  (monk-test-with-tmpdir dir
+    (let ((origin (concat dir "origin"))
+          (clone (concat dir "clone")))
+      (make-directory origin)
+      (monk-test-git origin "init" "-q" "-b" "trunk")
+      (with-temp-file (concat origin "/f") (insert "1"))
+      (monk-test-git origin "add" "f")
+      (monk-test-git origin "commit" "-q" "-m" "one")
+      ;; the policy names no branch: the clone lands on the remote's
+      (let* ((run (monk-test-converge (lambda (_m) (monk-git clone origin))))
+             (result (monk-test-result run clone)))
+        (should (eq 'repaired (monk-result-status result)))
+        (should (equal (list origin monk-git-default-branch-label) (plist-get (monk-result-changes result) :clone)))
+        (should (equal "trunk" (monk-test-git clone "rev-parse" "--abbrev-ref" "HEAD"))))
+      (should (eq 'kept (monk-test-status (monk-test-converge (lambda (_m) (monk-git clone origin))) clone)))
+      ;; the remote renames its default branch: the checkout follows,
+      ;; and the recorded origin/HEAD with it
+      (monk-test-git origin "branch" "-m" "trunk" "main")
+      (let* ((run (monk-test-converge (lambda (_m) (monk-git clone origin))))
+             (result (monk-test-result run clone))
+             (changes (monk-result-changes result)))
+        (should (eq 'repaired (monk-result-status result)))
+        (should (equal '("trunk" "main") (plist-get changes :checkout)))
+        (should (equal "main" (plist-get changes :branch)))
+        (should-not (plist-get changes :behind))
+        (should (equal "checked out main" (monk-result-comment result)))
+        (should (equal "main" (monk-test-git clone "rev-parse" "--abbrev-ref" "HEAD")))
+        (should (equal "refs/remotes/origin/main" (monk-test-git clone "symbolic-ref" "refs/remotes/origin/HEAD"))))
+      ;; no network (:update nil): the recorded origin/HEAD is the answer
+      (should (eq 'kept (monk-test-status (monk-test-converge (lambda (_m) (monk-git clone origin :update nil))) clone)))
+      ;; a commit on the renamed branch: a fast-forward, no switch
+      (with-temp-file (concat origin "/f") (insert "2"))
+      (monk-test-git origin "commit" "-q" "-am" "two")
+      (let* ((run (monk-test-converge (lambda (_m) (monk-git clone origin))))
+             (result (monk-test-result run clone)))
+        (should (eq 'repaired (monk-result-status result)))
+        (should-not (plist-get (monk-result-changes result) :checkout))
+        (should (string-prefix-p "fast-forwarded to " (monk-result-comment result)))
+        (should (equal "2" (with-temp-buffer (insert-file-contents (concat clone "/f")) (buffer-string)))))
+      (should (eq 'kept (monk-test-status (monk-test-converge (lambda (_m) (monk-git clone origin))) clone))))))
 
 (ert-deftest monk-test-git-submodules-follow-the-pointer ()
   "With :submodules t a clone brings its submodules, a fast-forward that
