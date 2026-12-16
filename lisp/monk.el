@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-14.2"
+(defconst monk-build "2026-12-16.1"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -4777,7 +4777,9 @@ the report shows them elsewhere."
     (while rest
       (let ((key (pop rest)) (value (pop rest)))
         (pcase key
-          ((or :degree :diff :evidence) nil)
+          ;; :branch is the git resource's bookkeeping for its repair;
+          ;; :checkout already names the branch the user reads
+          ((or :degree :diff :evidence :branch) nil)
           (:create (push (if (stringp value) (format "create → %s" value) "create") parts))
           (:content (push "content differs" parts))
           (:mode (push (if (and (consp value) (integerp (car value)))
@@ -4797,6 +4799,7 @@ the report shows them elsewhere."
           (:clone (push (format "clone %s (%s)" (car value) (cadr value)) parts))
           (:checkout (push (format "checkout %s → %s" (car value) (cadr value)) parts))
           (:behind (push (format "fast-forward to %s" (if (stringp value) (substring value 0 (min 8 (length value))) value)) parts))
+          (:submodules (push (format "submodules to their pointers: %s" (string-join value " ")) parts))
           (:worktree (push (format "worktree of %s (%s)" (car value) (cadr value)) parts))
           (:ahead (push (format "rebase %d local commit%s onto it" value (if (eql value 1) "" "s")) parts))
           (:dirty (push (format "%d uncommitted (%s): skip" (length value)

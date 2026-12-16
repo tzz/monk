@@ -35,7 +35,10 @@
   "Comment line that precedes a Monk-managed cron entry.")
 
 (defconst monk-git-default-branch "master"
-  "Branch used when a git resource gives none.")
+  "The branch a git resource falls back on when nothing else names one.
+A resource without `:branch' follows the remote's default branch, read
+from the remote when the check reaches it and from the checkout's
+`origin/HEAD' when not; this is the answer when neither says.")
 
 (defconst monk-systemd-unit-directory "/etc/systemd/system/"
   "Directory for system-level unit files.")
@@ -157,7 +160,7 @@ treating them as disabled would repair forever.")
          :documentation "Remote URL.")
    (branch :initarg :branch
            :initform nil
-           :documentation "Branch to check out.  Nil means `monk-git-default-branch'.")
+           :documentation "Branch to check out.  Nil means the remote's default branch.")
    (update :initarg :update
            :initform t
            :documentation "When non-nil, fast-forward an existing checkout on each run.")
@@ -191,6 +194,18 @@ not a commit; one such banner once became `:behind \"**\"'."
                                (regexp-quote (concat "refs/heads/" branch)))
                        output)
          (match-string 1 output))))
+
+(defun monk--git-remote-default (output)
+  "Return (BRANCH . COMMIT) from OUTPUT of `git ls-remote --symref origin HEAD'.
+The remote names the branch its HEAD points at, `ref: refs/heads/BRANCH
+HEAD', and its commit, `SHA HEAD', tab-separated.  Nil when either line
+is missing: an old server prints no symref line, a banner is neither."
+  (let ((case-fold-search nil) branch commit)
+    (when (string-match "^ref: refs/heads/\\([^\t\n]+\\)\tHEAD$" output)
+      (setq branch (match-string 1 output)))
+    (when (string-match "^\\([0-9a-f]\\{40\\}\\)\tHEAD$" output)
+      (setq commit (match-string 1 output)))
+    (and branch commit (cons branch commit))))
 
 (cl-defgeneric monk--git (resource machine &rest args)
   "Run git with ARGS inside the checkout of RESOURCE on MACHINE.")
@@ -269,6 +284,82 @@ A clone has a `.git' directory; a worktree has a `.git' file that
 names its repository.  Both answer to git."
   (file-exists-p (expand-file-name ".git" full)))
 
+(defun monk--git-recorded-default (resource machine)
+  "Return the branch the checkout of RESOURCE on MACHINE recorded as origin/HEAD.
+Git writes it at clone time; `git remote set-head' moves it.  Nil when
+the checkout has none."
+  (let ((ref (condition-case nil
+                 (monk--git resource machine "symbolic-ref" "-q" "refs/remotes/origin/HEAD")
+               (monk-exec-error nil))))
+    (and ref (string-prefix-p "refs/remotes/origin/" ref)
+         (substring ref (length "refs/remotes/origin/")))))
+
+(defun monk--git-wanted-branch (resource machine &optional remote-default)
+  "Return the branch RESOURCE wants on MACHINE.
+Its own `:branch'; else REMOTE-DEFAULT, what the remote's HEAD names;
+else the branch the checkout recorded at clone time; else
+`monk-git-default-branch'.  The recorded answer needs the checkout."
+  (or (oref resource branch)
+      remote-default
+      (and (monk-git-checkout-p (monk-machine-path machine (oref resource name) (oref resource sudo)))
+           (monk--git-recorded-default resource machine))
+      monk-git-default-branch))
+
+(defun monk--git-ls-remote-arguments (resource)
+  "Return the `ls-remote' arguments that tell RESOURCE where its remote branch is.
+With a `:branch', that branch's commit; without, the remote's HEAD and
+the branch it points at, in one round trip."
+  (if (oref resource branch)
+      (list "ls-remote" "origin" (format "refs/heads/%s" (oref resource branch)))
+    (list "ls-remote" "--symref" "origin" "HEAD")))
+
+(defun monk--git-remote-state (resource output)
+  "Return (BRANCH . COMMIT) for RESOURCE from OUTPUT of its `ls-remote'.
+COMMIT is nil when the remote has no such branch, or only a banner
+came back; the whole answer is nil when a remote without `:branch' did
+not say which branch its HEAD names."
+  (if (oref resource branch)
+      (cons (oref resource branch) (monk--git-remote-head output (oref resource branch)))
+    (monk--git-remote-default output)))
+
+(defun monk--git-changes (resource machine current-branch local-head remote)
+  "Return the changes of RESOURCE's checkout on MACHINE.
+CURRENT-BRANCH and LOCAL-HEAD are the checkout's; REMOTE is what
+`monk--git-remote-state' returned, or nil when the check did not ask.
+A branch the resource did not name goes into the changes as :branch,
+so the repair knows it without another round trip."
+  (let* ((branch (monk--git-wanted-branch resource machine (car remote)))
+         (changes nil))
+    (unless (equal current-branch branch)
+      (setq changes (plist-put changes :checkout (list current-branch branch))))
+    ;; no such branch on the remote, or only a banner came back:
+    ;; nothing to compare, leave the checkout alone
+    (when (and (cdr remote) (not (equal (cdr remote) local-head)))
+      (setq changes (plist-put changes :behind (cdr remote))))
+    (when (and changes (not (oref resource branch)))
+      (setq changes (plist-put changes :branch branch)))
+    (monk--git-submodule-changes resource machine changes)))
+
+(defun monk--git-switch-branch (resource machine changes)
+  "Check out the branch CHANGES name for RESOURCE on MACHINE; return the note.
+When the resource follows the remote's default, the checkout's
+recorded `origin/HEAD' moves too, so an offline check agrees with the
+remote from then on."
+  (let ((branch (monk--git-repair-branch resource changes)))
+    (monk--git resource machine "checkout" "--quiet" branch)
+    (unless (oref resource branch)
+      (monk--git resource machine "remote" "set-head" "origin" branch))
+    (format "checked out %s" branch)))
+
+(defun monk--git-repair-branch (resource changes)
+  "Return the branch a repair of RESOURCE for CHANGES checks out and merges.
+Signal when nothing names one: a repair of a checkout always follows a
+check that did."
+  (or (oref resource branch)
+      (plist-get changes :branch)
+      (signal 'monk-resource-error
+              (list (format "%s: the check did not say which branch to follow" (oref resource name))))))
+
 (defconst monk-git-submodule-stale-regexp "\\`[-+U]"
   "The first column of a `git submodule status' line off its pointer.
 `-' is not initialized, `+' is at another commit, `U' has conflicts.")
@@ -313,9 +404,11 @@ submodule note added."
         (if note (cons note notes) notes))
     notes))
 
+(defconst monk-git-default-branch-label "the remote's default branch"
+  "What a plan calls the branch of a clone that names none.")
+
 (cl-defmethod monk-check ((r monk-git-resource) (m monk-machine))
-  (let ((full (monk-machine-path m (oref r name) (oref r sudo)))
-        (branch (or (oref r branch) monk-git-default-branch)))
+  (let ((full (monk-machine-path m (oref r name) (oref r sudo))))
     (cond
      ((not (monk-git-checkout-p full))
       (when (and (file-exists-p full)
@@ -323,47 +416,43 @@ submodule note added."
         (signal 'monk-resource-error
                 (list (format "%s exists, is not empty, and is not a git checkout"
                               (oref r name)))))
-      (list :clone (list (oref r repo) branch)))
+      (list :clone (list (oref r repo) (or (oref r branch) monk-git-default-branch-label))))
      (t
-      (let ((changes nil)
-            (current-branch (monk--git r m "rev-parse" "--abbrev-ref" "HEAD")))
-        (unless (equal current-branch branch)
-          (setq changes (plist-put changes :checkout (list current-branch branch))))
-        (when (oref r update)
-          ;; ls-remote reads the remote without touching the checkout,
-          ;; so check stays side-effect free.
-          (let* ((remote-head (monk--git-remote-head
-                               (monk--git r m "ls-remote" "origin" (format "refs/heads/%s" branch))
-                               branch))
-                 (local-head (monk--git r m "rev-parse" "HEAD")))
-            ;; no such branch on the remote, or only a banner came back:
-            ;; nothing to compare, leave the checkout alone
-            (when (and remote-head (not (equal remote-head local-head)))
-              (setq changes (plist-put changes :behind remote-head)))))
-        (monk--git-submodule-changes r m changes))))))
+      ;; ls-remote reads the remote without touching the checkout, so
+      ;; check stays side-effect free
+      (monk--git-changes r m
+                         (monk--git r m "rev-parse" "--abbrev-ref" "HEAD")
+                         (monk--git r m "rev-parse" "HEAD")
+                         (and (oref r update)
+                              (monk--git-remote-state
+                               r (apply #'monk--git r m (monk--git-ls-remote-arguments r)))))))))
 
 (cl-defmethod monk-repair ((r monk-git-resource) (m monk-machine) changes)
   (let ((full (monk-machine-path m (oref r name) (oref r sudo)))
-        (branch (or (oref r branch) monk-git-default-branch))
         (notes nil))
     (when (plist-get changes :clone)
       (dolist (dir (monk--parent-directories-to-create full))
         (make-directory dir))
       ;; `vc-git-clone' runs in `default-directory', so the parent of
       ;; the checkout on M decides where, and with what rights, it runs.
+      ;; A nil branch clones the remote's default.
       (let ((default-directory (file-name-directory (directory-file-name full))))
         (unless (with-temp-buffer
-                  (vc-git-clone (oref r repo) (monk-machine-local-path full) branch))
+                  (vc-git-clone (oref r repo) (monk-machine-local-path full) (oref r branch)))
           (signal 'monk-exec-error
                   (list (oref m name) (list vc-git-program "clone" (oref r repo)) 1
                         (format "clone of %s failed" (oref r repo))))))
       (push "cloned" notes))
+    ;; fetch before a branch switch: a branch the remote gained since
+    ;; the clone exists locally only after the fetch, and git makes
+    ;; the tracking branch from it on checkout
+    (when (or (plist-get changes :behind) (plist-get changes :checkout))
+      (monk--git-fetch r m))
     (when (plist-get changes :checkout)
-      (monk--git r m "checkout" "--quiet" branch)
-      (push (format "checked out %s" branch) notes))
+      (push (monk--git-switch-branch r m changes) notes))
     (when (plist-get changes :behind)
-      (monk--git-fetch r m)
-      (monk--git r m "merge" "--quiet" "--ff-only" (format "origin/%s" branch))
+      (monk--git r m "merge" "--quiet" "--ff-only"
+                 (format "origin/%s" (monk--git-repair-branch r changes)))
       (push (format "fast-forwarded to %s"
                     (monk--git-describe-commit r m (plist-get changes :behind)))
             notes))
@@ -386,12 +475,15 @@ submodule note added."
 
 (cl-defmethod monk--git-local-state ((r monk-git-resource) (m monk-machine))
   "Return (FULL BRANCH CURRENT-BRANCH LOCAL-HEAD) for R on M.
-Without a checkout, (FULL BRANCH).  Signal when the directory is not
-empty and not a checkout."
-  (let ((full (monk-machine-path m (oref r name) (oref r sudo)))
-        (branch (or (oref r branch) monk-git-default-branch)))
+BRANCH is the one R wants as far as the machine alone can tell: its
+own, else the checkout's recorded `origin/HEAD', else the fallback
+\(`monk--git-wanted-branch' without the remote's answer).  Without a
+checkout, (FULL BRANCH).  Signal when the directory is not empty and
+not a checkout."
+  (let ((full (monk-machine-path m (oref r name) (oref r sudo))))
     (if (monk-git-checkout-p full)
-        (list full branch
+        (list full
+              (monk--git-wanted-branch r m)
               (monk--git r m "rev-parse" "--abbrev-ref" "HEAD")
               (monk--git r m "rev-parse" "HEAD"))
       (when (and (file-exists-p full)
@@ -399,35 +491,30 @@ empty and not a checkout."
         (signal 'monk-resource-error
                 (list (format "%s exists, is not empty, and is not a git checkout"
                               (oref r name)))))
-      (list full branch))))
+      (list full (monk--git-wanted-branch r m)))))
 
 (cl-defmethod monk-check-prepare ((r monk-git-resource) (m monk-machine))
   "The `ls-remote' for R on M when the checkout exists and has :update."
-  (pcase-let ((`(,full ,branch . ,cloned) (monk--git-local-state r m)))
+  (pcase-let ((`(,full ,_branch . ,cloned) (monk--git-local-state r m)))
     (and cloned (oref r update)
-         (list vc-git-program "ls-remote" "origin" (format "refs/heads/%s" branch)
-               :directory (monk-machine-local-path full)))))
+         (append (list vc-git-program) (monk--git-ls-remote-arguments r)
+                 (list :directory (monk-machine-local-path full))))))
 
 (cl-defmethod monk-check-finish ((r monk-git-resource) (m monk-machine) exec)
   "Changes of R on M from EXEC, its `ls-remote'.
 The local state is read again here, after the batch."
-  (pcase-let ((`(,_full ,branch ,current-branch ,local-head) (monk--git-local-state r m)))
+  (pcase-let ((`(,_full ,_branch ,current-branch ,local-head) (monk--git-local-state r m)))
     (unless (monk-exec-ok-p exec)
       (signal 'monk-exec-error
               (list (oref m name) (monk-exec-command exec) (monk-exec-exit-code exec)
                     (string-trim (monk-exec-output exec)))))
-    (let ((changes nil)
-          (remote-head (monk--git-remote-head (monk-exec-output exec) branch)))
-      (unless (equal current-branch branch)
-        (setq changes (plist-put changes :checkout (list current-branch branch))))
-      (when (and remote-head (not (equal remote-head local-head)))
-        (setq changes (plist-put changes :behind remote-head)))
-      (monk--git-submodule-changes r m changes))))
+    (monk--git-changes r m current-branch local-head
+                       (monk--git-remote-state r (monk-exec-output exec)))))
 
 (cl-defmethod monk-repair-prepare ((r monk-git-resource) (m monk-machine) changes)
-  "The `fetch' of R on M when CHANGES say it is behind.
-Nil for a clone or a branch switch, which `monk-repair' does."
-  (and (plist-get changes :behind)
+  "The `fetch' of R on M when CHANGES say it is behind or on another branch.
+Nil for a clone, which `monk-repair' does."
+  (and (or (plist-get changes :behind) (plist-get changes :checkout))
        (not (plist-get changes :clone))
        (list vc-git-program "fetch" "--quiet" "origin"
              :directory (monk-machine-local-path
@@ -437,7 +524,7 @@ Nil for a clone or a branch switch, which `monk-repair' does."
   "Merge for R on M after EXEC, the `fetch', with CHANGES from the check.
 When stale tracking refs blocked the fetch, prune origin and fetch
 again first."
-  (let ((branch (or (oref r branch) monk-git-default-branch))
+  (let ((branch (monk--git-repair-branch r changes))
         (notes nil))
     (unless (monk-exec-ok-p exec)
       (if (string-match-p monk-git-stale-ref-regexp (monk-exec-output exec))
@@ -447,10 +534,10 @@ again first."
                 (list (oref m name) (monk-exec-command exec) (monk-exec-exit-code exec)
                       (string-trim (monk-exec-output exec))))))
     (when (plist-get changes :checkout)
-      (monk--git r m "checkout" "--quiet" branch)
-      (push (format "checked out %s" branch) notes))
-    (monk--git r m "merge" "--quiet" "--ff-only" (format "origin/%s" branch))
-    (push (format "fast-forwarded to %s" (monk--git-describe-commit r m (plist-get changes :behind))) notes)
+      (push (monk--git-switch-branch r m changes) notes))
+    (when (plist-get changes :behind)
+      (monk--git r m "merge" "--quiet" "--ff-only" (format "origin/%s" branch))
+      (push (format "fast-forwarded to %s" (monk--git-describe-commit r m (plist-get changes :behind))) notes))
     (string-join (nreverse (monk--git-repair-submodules r m changes notes)) ", ")))
 
 (cl-defmethod monk-resource-paths ((r monk-git-resource))
@@ -462,7 +549,7 @@ Watching the whole checkout would fire on every edit inside it."
   "Ensure a git checkout of REPO at PATH."
   ((path :type path :doc "The checkout directory.")
    (repo :type string :doc "Remote URL."))
-  ((branch :type string :doc "Branch to check out; default `monk-git-default-branch'.")
+  ((branch :type string :doc "Branch to check out; without it, the remote's default branch.")
    (update :type boolean :default t :doc "Fast-forward an existing checkout on each run.")
    (submodules :type boolean :doc "Keep the submodules initialized and at the recorded commits.")))
 
