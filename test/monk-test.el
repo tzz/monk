@@ -3460,6 +3460,41 @@ The failed resource is checked again in that pass and stays failed."
   (should-not (member "disabled" monk-systemd-enabled-states))
   (should-not (member "masked" monk-systemd-enabled-states)))
 
+(ert-deftest monk-test-systemd-unit-reloads-a-stale-manager ()
+  "A unit file the manager has not loaded is a change even when its content matches.
+Two machines with one home write the same file; the second one's
+systemd still runs the old definition until it reloads."
+  (monk-test-with-tmpdir dir
+    (let* ((monk-systemd-user-unit-directory dir)
+           (m (monk-test-machine))
+           (content "[Service]\nExecStart=/bin/true\n")
+           (stale "yes")
+           (calls nil)
+           (r (monk-systemd-unit-resource :name "x.service" :content content :user-unit t)))
+      (with-temp-file (concat dir "x.service") (insert content))
+      (cl-letf (((symbol-function 'monk-exec)
+                 (lambda (_m program &rest args)
+                   (let* ((words (seq-take-while #'stringp (cons program args)))
+                          (systemctl (member "systemctl" words))
+                          (verb (and systemctl (seq-find (lambda (w) (not (string-prefix-p "--" w)))
+                                                         (cdr systemctl)))))
+                     (when verb (push (cdr systemctl) calls))
+                     (monk-exec-create
+                      :exit-code 0
+                      :output (pcase verb
+                                ("is-enabled" "enabled\n")
+                                ("is-active" "active\n")
+                                ("show" (concat stale "\n"))
+                                (_ (if (equal program "id") "1000\n" ""))))))))
+        (should (equal '(:reload t) (monk-check r m)))
+        (should (equal "unit file newer than the loaded one" (monk-describe-changes '(:reload t))))
+        (setq calls nil)
+        (should (equal "daemon-reload, restarted" (monk-repair r m '(:reload t))))
+        (should (equal '(("--user" "daemon-reload") ("--user" "restart" "x.service"))
+                       (nreverse calls)))
+        (setq stale "no")
+        (should-not (monk-check r m))))))
+
 ;;;; Orchestration across machines
 
 (defun monk-test-machines (&rest names)

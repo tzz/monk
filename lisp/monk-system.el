@@ -690,12 +690,20 @@ Watching the whole checkout would fire on every edit inside it."
     (let ((enabled (string-trim
                     (monk-exec-output (monk--systemctl r m "is-enabled" (oref r name)))))
           (active (string-trim
-                   (monk-exec-output (monk--systemctl r m "is-active" (oref r name))))))
+                   (monk-exec-output (monk--systemctl r m "is-active" (oref r name)))))
+          (stale (string-trim
+                  (monk-exec-output (monk--systemctl r m "show" "-p" "NeedDaemonReload" "--value"
+                                                     (oref r name))))))
       (unless (eq (oref r enabled)
                   (and (member enabled monk-systemd-enabled-states) t))
         (setq changes (plist-put changes :enabled (list enabled (oref r enabled)))))
       (unless (eq (oref r started) (equal active "active"))
-        (setq changes (plist-put changes :started (list active (oref r started))))))
+        (setq changes (plist-put changes :started (list active (oref r started)))))
+      ;; The file on disk is not what the manager loaded: written by
+      ;; something else, or by this resource from another machine that
+      ;; shares the home.  A start would run the stale definition.
+      (when (and (equal stale "yes") (not (plist-get changes :content)))
+        (setq changes (plist-put changes :reload t))))
     changes))
 
 (cl-defmethod monk-diff ((r monk-systemd-unit-resource) (m monk-machine) changes)
@@ -712,11 +720,15 @@ Watching the whole checkout would fire on every edit inside it."
                        (not (oref r user-unit)) monk-file-default-mode)
       (monk--systemctl r m "daemon-reload")
       (push "unit file" notes))
+    (when (plist-get changes :reload)
+      (monk--systemctl r m "daemon-reload")
+      (push "daemon-reload" notes))
     (when (plist-get changes :enabled)
       (monk--systemctl r m (if (oref r enabled) "enable" "disable") (oref r name))
       (push (if (oref r enabled) "enabled" "disabled") notes))
     (when (or (plist-get changes :started)
-              (and (plist-get changes :content) (oref r started)))
+              (and (or (plist-get changes :content) (plist-get changes :reload))
+                   (oref r started)))
       (monk--systemctl r m (if (oref r started) "restart" "stop") (oref r name))
       (push (if (oref r started) "restarted" "stopped") notes))
     (string-join (nreverse notes) ", ")))

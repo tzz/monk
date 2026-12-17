@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-17.4"
+(defconst monk-build "2026-12-17.5"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -4812,6 +4812,7 @@ the report shows them elsewhere."
                         parts))
           (:enabled (push (format "%s → %s" (car value) (if (cadr value) "enabled" "disabled")) parts))
           (:started (push (format "%s → %s" (car value) (if (cadr value) "started" "stopped")) parts))
+          (:reload (push "unit file newer than the loaded one" parts))
           (:live (push (format "live %s → %s" (car value) (cadr value)) parts))
           (:persist (push (format "persist %s" value) parts))
           (:run (push (format "run %s" (string-join (mapcar (lambda (a) (format "%s" a)) value) " ")) parts))
