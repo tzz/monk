@@ -192,10 +192,10 @@ directory still says what it holds."
                       (expand-file-name monk-repo-mirrors-directory-name (monk-home-directory)))))
 
 (defun monk-repo--git-ok (directory &rest args)
-  "Run git ARGS in DIRECTORY through vc-git.  Return the output or nil."
+  "Run git ARGS in DIRECTORY (`monk-git-call').  Return the output or nil."
   (let ((default-directory (file-name-as-directory directory)))
     (with-temp-buffer
-      (and (eql 0 (apply #'vc-git--call nil '(t nil) (car args) (cdr args)))
+      (and (eql 0 (apply #'monk-git-call nil '(t nil) (car args) (cdr args)))
            (buffer-string)))))
 
 (defun monk-repo--git-binary (directory &rest args)

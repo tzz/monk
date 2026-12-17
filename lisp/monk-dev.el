@@ -390,6 +390,16 @@ will go, they are not changes on their own."
               (setq changes (plist-put changes :ahead ahead)))))
         changes))))
 
+(cl-defmethod monk-resource-network-hosts ((r monk-checkout-resource))
+  "A received checkout never talks to its remote: the policy's own endpoints alone.
+The git method would add the remote, and an offline remote would then
+leave a checkout alone that needs no network at all."
+  (if (oref r received)
+      (delete-dups
+       (delq nil (mapcar #'monk-url-endpoint
+                         (let ((n (oref r network))) (if (listp n) n (list n))))))
+    (cl-call-next-method)))
+
 (cl-defmethod monk-resource-skip-reason ((r monk-checkout-resource) (m monk-machine))
   "A received checkout that has not arrived yet is skipped, not cloned."
   (or (cl-call-next-method)
