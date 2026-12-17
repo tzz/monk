@@ -1234,8 +1234,11 @@ is already recorded."
 ;;;; systemd units
 
 (defun monk-agent--exec-start (function)
-  "Return the ExecStart line that runs FUNCTION in batch Emacs."
-  (format "%s --batch -L %s -l %s -f %s"
+  "Return the ExecStart line that runs FUNCTION in batch Emacs.
+No site file: a distribution's site-start.d is for sessions, loads
+what packages it finds, and prints or fails in batch (Debian's
+50a2ps.el does both); the agent needs Monk and the policy alone."
+  (format "%s --batch --no-site-file -L %s -l %s -f %s"
           monk-agent-emacs
           (shell-quote-argument (directory-file-name
                                  (or monk-agent-load-path

@@ -5261,7 +5261,7 @@ this suite reports inotify and delivers nothing."
         (monk-agent-load-path "/opt/monk/lisp")
         (monk-agent-policy-file "/etc/monk/policy.el"))
     (let ((svc (monk-agent-service-unit)))
-      (should (string-match-p "^ExecStart=/usr/bin/emacs --batch -L /opt/monk/lisp -l /etc/monk/policy.el -f monk-agent-main$" svc))
+      (should (string-match-p "^ExecStart=/usr/bin/emacs --batch --no-site-file -L /opt/monk/lisp -l /etc/monk/policy.el -f monk-agent-main$" svc))
       (should (string-match-p "^Restart=on-failure$" svc))
       (should (string-match-p "^StateDirectory=monk$" svc))
       (should (string-match-p "^WantedBy=multi-user.target$" svc)))

@@ -240,7 +240,7 @@ the units it installs name the same Emacs and the same paths."
 export MONASTERY=\"$HOME/%s\"
 MONK=%s
 EMACS=$(command -v emacs) || { echo 'no emacs on PATH' >&2; exit 2; }
-\"$EMACS\" --batch -L \"$MONK/lisp\" -L \"$MONK/rulebook\" -l rulebook -f %s
+\"$EMACS\" --batch --no-site-file -L \"$MONK/lisp\" -L \"$MONK/rulebook\" -l rulebook -f %s
 " monastery-sync-monastery-path monk rulebook-sync-enroll-batch-function)))
 
 (defun rulebook-sync--enroll (host label pushes)
