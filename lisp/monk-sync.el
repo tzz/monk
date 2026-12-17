@@ -45,6 +45,7 @@
 ;;; Code:
 
 (require 'monk)
+(require 'monk-system)
 
 (defconst monk-rsync-program "rsync"
   "The rsync binary.")
@@ -129,6 +130,13 @@ fails instead of asking for a password the agent cannot type.  Nil
 passes no `-e' and rsync uses its own default."
   :type '(choice (const nil) string (repeat string))
   :group 'monk)
+
+(defun monk-rsync-transport-words (transport)
+  "Return TRANSPORT, a string or a list of words, as a list of words.
+Nil, no transport given, is plain `ssh'."
+  (cond ((null transport) (list "ssh"))
+        ((stringp transport) (split-string transport))
+        (t transport)))
 
 (defun monk-rsync-transport-string (transport)
   "Return TRANSPORT, a string or a list of words, as the one string rsync wants.
@@ -425,6 +433,230 @@ CHANGES: the two can differ when the source moved in between."
    (reachable :type string :doc "Host to probe on the ssh port first; unreachable means skipped.")
    (timeout :type integer :doc "Seconds without data before rsync gives up (--timeout).  60 unless given; 0 for no limit.")
    (transport :type any :doc "Remote shell for -e: a string, a list of words, or the symbol `none' for rsync's own.  `monk-rsync-default-transport' unless given.")))
+
+;;;; git push: a checkout on a host that cannot pull
+;;
+;; `monk-git-push' keeps a checkout on another host at the tip of a
+;; local branch by pushing to it.  For a host that has no way to fetch
+;; the remote itself: no key, no route to the forge, a git whose https
+;; helper is broken.  The receiving repository is made on first
+;; contact with `receive.denyCurrentBranch updateInstead', so a push
+;; to its checked-out branch updates the working tree.  The check asks
+;; the host, in one ssh command, where its HEAD is, which branch it is
+;; on, and whether the tree is clean; a dirty tree or a diverged
+;; history is a skip with the reason, never a force.  The push itself
+;; is git's, with the same ssh transport rsync uses.
+;;
+;;   (monk-git-push "monk to work" "~/source/monk" "work:source/emacs/monk"
+;;                  :reachable "work")
+
+(defclass monk-git-push-resource (monk-resource)
+  ((checkout :initarg :checkout
+             :type string
+             :documentation "The local checkout pushed from.  `~' expands on the running machine.")
+   (destination :initarg :destination
+                :type string
+                :documentation "`host:path', path relative to the remote home unless absolute.")
+   (branch :initarg :branch
+           :initform nil
+           :documentation "The local branch pushed.  Nil means the checkout's current branch.")
+   (remote-branch :initarg :remote-branch
+                  :initform nil
+                  :documentation "The branch the host checks out.  Nil means the same name as the local one.")
+   (reachable :initarg :reachable
+              :initform nil
+              :documentation "Host name to probe first.  Unreachable means skipped, not failed.")
+   (transport :initarg :transport
+              :initform 'default
+              :documentation "The ssh command, as `monk-rsync' takes it; `default' means `monk-rsync-default-transport'.")
+   (timeout :initarg :timeout
+            :initform nil
+            :documentation "Seconds the push may take; nil means `monk-exec-timeout'.
+A first push of a large history goes past the limit meant for stuck transfers.")
+   (project :initarg :project
+            :initform nil
+            :documentation "The project of a push `monk-dev-push-resources' made, or nil."))
+  "A checkout on a host kept at a local branch's tip by pushing.")
+
+(defun monk-git-push--destination (r)
+  "Return (HOST . PATH) from the destination of R, or signal."
+  (let ((destination (oref r destination)))
+    (if (string-match "\\`\\([^/:]+\\):\\(.+\\)\\'" destination)
+        (cons (match-string 1 destination) (match-string 2 destination))
+      (signal 'monk-resource-error (list (format "%s: destination %s is not host:path" (oref r name) destination))))))
+
+(defun monk-git-push--transport (r)
+  "Return the ssh command of R as a list of words."
+  (monk-rsync-transport-words
+   (if (eq (oref r transport) 'default) monk-rsync-default-transport (oref r transport))))
+
+(defconst monk-git-push-inspect-script
+  "if [ -e %s/.git ]; then cd %s && printf 'head %%s\\nbranch %%s\\n' \"$(git rev-parse HEAD 2>/dev/null)\" \"$(git rev-parse --abbrev-ref HEAD 2>/dev/null)\" && git status --porcelain --untracked-files=no | head -20 | sed 's/^/dirty /'; elif [ -e %s ]; then echo exists; else echo absent; fi"
+  "The shell the host runs for the check: HEAD, branch, dirty files, or absent.
+Each %s is the quoted path.  A repository with no commits yet prints
+an empty head.")
+
+(defun monk-git-push--remote-state (r m)
+  "Ask the host of R, from M, about the destination checkout.
+Return a plist: :absent t, :exists t (something there that is not a
+repository), or :head SHA (nil when unborn), :branch NAME, :dirty FILES."
+  (pcase-let* ((`(,host . ,path) (monk-git-push--destination r))
+               (quoted (shell-quote-argument path))
+               (transport (monk-git-push--transport r))
+               (exec (apply #'monk-exec m (car transport)
+                            (append (cdr transport)
+                                    (list host (format monk-git-push-inspect-script quoted quoted quoted))))))
+    (unless (monk-exec-ok-p exec)
+      (signal 'monk-resource-error
+              (list (format "%s: could not ask %s about %s (ssh exit %d): %s"
+                            (oref r name) host path (monk-exec-exit-code exec)
+                            (monk-rsync--transport-message exec)))))
+    (let ((state nil))
+      (dolist (line (split-string (monk-exec-output exec) "\n" t))
+        (cond
+         ((equal line "absent") (setq state (plist-put state :absent t)))
+         ((equal line "exists") (setq state (plist-put state :exists t)))
+         ((string-match "\\`head \\([0-9a-f]*\\)\\'" line)
+          (setq state (plist-put state :head (let ((sha (match-string 1 line)))
+                                               (and (not (string-empty-p sha)) sha)))))
+         ((string-match "\\`branch \\(.+\\)\\'" line)
+          (setq state (plist-put state :branch (match-string 1 line))))
+         ((string-match "\\`dirty \\(.+\\)\\'" line)
+          (setq state (plist-put state :dirty (append (plist-get state :dirty)
+                                                      (list (string-trim (match-string 1 line)))))))))
+      state)))
+
+(defun monk-git-push--local (r m)
+  "Return (TIP BRANCH REMOTE-BRANCH) for R on M: what is pushed, where to.
+Signal when the local checkout is missing."
+  (let ((checkout (monk-machine-path m (oref r checkout))))
+    (unless (monk-git-checkout-p checkout)
+      (signal 'monk-resource-error (list (format "%s: no checkout at %s to push from" (oref r name) (oref r checkout)))))
+    (let* ((branch (or (oref r branch) (monk--git-in checkout "rev-parse" "--abbrev-ref" "HEAD")))
+           (tip (monk--git-in checkout "rev-parse" branch)))
+      (list tip branch (or (oref r remote-branch) branch)))))
+
+(defun monk-git-push--ancestor-p (r m commit tip)
+  "Return non-nil when COMMIT is an ancestor of TIP in R's checkout on M.
+An unknown COMMIT (made on the host, never here) is not."
+  (condition-case nil
+      (progn (monk--git-in (monk-machine-path m (oref r checkout)) "merge-base" "--is-ancestor" commit tip) t)
+    (monk-exec-error nil)))
+
+(cl-defmethod monk-resource-network-hosts ((r monk-git-push-resource))
+  "The destination host, on the ssh port."
+  (delete-dups (append (cl-call-next-method)
+                       (delq nil (list (monk-url-endpoint (oref r destination)))))))
+
+(cl-defmethod monk-resource-available-p ((r monk-git-push-resource) (m monk-machine))
+  "Nil when R can run on M: git exists and the :reachable host answers."
+  (or (monk-program-available-p m vc-git-program)
+      (and (oref r reachable)
+           (not (monk-host-reachable-p (oref r reachable)))
+           (format "%s is not reachable" (oref r reachable)))))
+
+(cl-defmethod monk-check ((r monk-git-push-resource) (m monk-machine))
+  (pcase-let* ((`(,tip ,_branch ,remote-branch) (monk-git-push--local r m))
+               (`(,host . ,path) (monk-git-push--destination r))
+               (state (monk-git-push--remote-state r m))
+               (changes nil))
+    (cond
+     ((plist-get state :exists)
+      (signal 'monk-resource-error
+              (list (format "%s: %s on %s exists and is not a git checkout" (oref r name) path host))))
+     ((plist-get state :absent)
+      (list :create (list host path)))
+     (t
+      (let ((head (plist-get state :head)))
+        (unless (equal head tip)
+          (setq changes (plist-put changes :push (list (or head "unborn") tip)))
+          (when (and head (not (monk-git-push--ancestor-p r m head tip)))
+            (setq changes (plist-put changes :diverged head))))
+        (unless (equal (plist-get state :branch) remote-branch)
+          (setq changes (plist-put changes :checkout (list (plist-get state :branch) remote-branch))))
+        (when (and changes (plist-get state :dirty))
+          (setq changes (plist-put changes :dirty (plist-get state :dirty))))
+        changes)))))
+
+(defun monk-git-push--run (r m host path &rest args)
+  "Run git ARGS in the local checkout of R on M, with ssh set up for HOST.
+Signal on failure; PATH names the destination in the message."
+  ;; the environment, not `core.sshCommand': a GIT_SSH_COMMAND already in
+  ;; the environment wins over the config, and the push must use this
+  ;; transport whatever the shell around the agent set
+  (let ((exec (let ((process-environment
+                     (cons (concat "GIT_SSH_COMMAND=" (monk-rsync-transport-string (monk-git-push--transport r)))
+                           process-environment)))
+                (apply #'monk-exec m vc-git-program
+                       "-C" (monk-machine-expand m (oref r checkout))
+                       (append args (and (oref r timeout) (list :timeout (oref r timeout))))))))
+    (unless (monk-exec-ok-p exec)
+      (signal 'monk-exec-error
+              (list (oref m name) (monk-exec-command exec) (monk-exec-exit-code exec)
+                    (format "%s:%s: %s" host path (string-trim (monk-exec-output exec))))))
+    exec))
+
+(defun monk-git-push--remote (r m host command)
+  "Run shell COMMAND on HOST for R from M; signal on failure."
+  (let* ((transport (monk-git-push--transport r))
+         (exec (apply #'monk-exec m (car transport) (append (cdr transport) (list host command)))))
+    (unless (monk-exec-ok-p exec)
+      (signal 'monk-exec-error
+              (list (oref m name) (monk-exec-command exec) (monk-exec-exit-code exec)
+                    (format "%s: %s" host (string-trim (monk-exec-output exec))))))
+    exec))
+
+(cl-defmethod monk-repair ((r monk-git-push-resource) (m monk-machine) changes)
+  (pcase-let* ((`(,tip ,branch ,remote-branch) (monk-git-push--local r m))
+               (`(,host . ,path) (monk-git-push--destination r))
+               (quoted (shell-quote-argument path))
+               (notes nil))
+    (when (plist-get changes :dirty)
+      (signal 'monk-deferred-error
+              (list (format "%d uncommitted on %s (%s); not pushed"
+                            (length (plist-get changes :dirty)) host
+                            (truncate-string-to-width (string-join (plist-get changes :dirty) ", ") 60 nil nil "…")))))
+    (when (plist-get changes :diverged)
+      (signal 'monk-deferred-error
+              (list (format "%s is at %s, not in this history; not pushed"
+                            host (substring (plist-get changes :diverged) 0 8)))))
+    (when (plist-get changes :create)
+      ;; updateInstead: a push to the checked-out branch moves the tree
+      (monk-git-push--remote r m host
+                             (format "mkdir -p %s && git -C %s init -q -b %s && git -C %s config receive.denyCurrentBranch updateInstead"
+                                     quoted quoted (shell-quote-argument remote-branch) quoted))
+      (push (format "created %s:%s" host path) notes))
+    ;; a branch switch pushes too: the branch the host must check out
+    ;; exists there only once something was pushed to it
+    (when (or (plist-get changes :create) (plist-get changes :push) (plist-get changes :checkout))
+      ;; a repository that was there before this resource (a clone the
+      ;; host made itself) refuses a push to its checked-out branch
+      ;; until it has updateInstead too
+      (unless (plist-get changes :create)
+        (monk-git-push--remote r m host (format "git -C %s config receive.denyCurrentBranch updateInstead" quoted)))
+      (monk-git-push--run r m host path "push" "--quiet" (concat host ":" path)
+                          (format "%s:refs/heads/%s" branch remote-branch))
+      (push (format "pushed %s" (monk--git-describe-commit-in (monk-machine-path m (oref r checkout)) tip)) notes))
+    (when (plist-get changes :checkout)
+      (monk-git-push--remote r m host (format "git -C %s checkout -q %s" quoted (shell-quote-argument remote-branch)))
+      (push (format "%s checked out %s" host remote-branch) notes))
+    (string-join (nreverse notes) ", ")))
+
+(cl-defmethod monk-resource-paths ((r monk-git-push-resource))
+  "The local checkout's .git: a commit here is drift for the push."
+  (list (concat (file-name-as-directory (oref r checkout)) ".git")))
+
+(monk-define-resource monk-git-push monk-git-push-resource
+  "Ensure the checkout at DESTINATION is at the tip of CHECKOUT's branch."
+  ((name :type string :doc "Identifies the push.")
+   (checkout :type path :doc "The local checkout pushed from.")
+   (destination :type string :doc "host:path on the receiving host."))
+  ((branch :type string :doc "The local branch pushed; the current one unless given.")
+   (remote-branch :type string :doc "The branch the host keeps checked out; the local name unless given.")
+   (reachable :type string :doc "Host to probe on the ssh port first; unreachable means skipped.")
+   (transport :type any :doc "The ssh command, a string or a list of words; `monk-rsync-default-transport' unless given.")
+   (timeout :type integer :doc "Seconds the push may take; `monk-exec-timeout' unless given.")
+   (project :type string :doc "The project this push belongs to, when a project map made it.")))
 
 (monk-note-load 'monk-sync)
 (provide 'monk-sync)

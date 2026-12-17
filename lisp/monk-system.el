@@ -210,16 +210,22 @@ is missing: an old server prints no symref line, a banner is neither."
 (cl-defgeneric monk--git (resource machine &rest args)
   "Run git with ARGS inside the checkout of RESOURCE on MACHINE.")
 
-(defun monk--git-describe-commit (resource machine commit)
-  "Return COMMIT of RESOURCE on MACHINE as `abcdef12 (title)'.
-The title is the commit's subject line, after a fetch brought the
-object in; without it, the short id alone."
+(defun monk--git-describe-commit-in (directory commit)
+  "Return COMMIT of the checkout at DIRECTORY as `abcdef12 (title)'.
+The title is the commit's subject line when the object is there;
+without it, the short id alone."
   (let ((title (condition-case nil
-                   (monk--git resource machine "log" "-1" "--format=%s" commit)
+                   (monk--git-in directory "log" "-1" "--format=%s" commit)
                  (error nil))))
     (if (and title (not (string-empty-p title)))
         (format "%s (%s)" (substring commit 0 8) (truncate-string-to-width title 60 nil nil "…"))
       (substring commit 0 8))))
+
+(defun monk--git-describe-commit (resource machine commit)
+  "Return COMMIT of RESOURCE on MACHINE as `abcdef12 (title)'.
+The title is the commit's subject line, after a fetch brought the
+object in; without it, the short id alone."
+  (monk--git-describe-commit-in (monk-machine-path machine (oref resource name) (oref resource sudo)) commit))
 
 (cl-defmethod monk--git ((r monk-git-resource) (m monk-machine) &rest args)
   (apply #'monk--git-in (monk-machine-path m (oref r name) (oref r sudo)) args))
@@ -1020,7 +1026,11 @@ result is what the predicate says.  Ansible's changed_when.")
    (failed-when :initarg :failed-when
                 :initform nil
                 :documentation "Decides failure instead of the exit code.  Same forms as
-`changed-when'.  Ansible's failed_when."))
+`changed-when'.  Ansible's failed_when.")
+   (timeout :initarg :timeout
+            :initform nil
+            :documentation "Seconds the command may run; nil means `monk-exec-timeout'.
+For a build that takes longer than the limit meant for stuck transfers."))
   "A command that runs unless CREATES exists or UNLESS-COMMAND succeeds.
 Without either guard the command is always kept and runs only as a
 watch action, so `:watch' makes it a handler in the Ansible sense.
@@ -1058,7 +1068,9 @@ Monk merges the streams."
 
 (cl-defmethod monk-repair ((r monk-command-resource) (m monk-machine) _changes)
   (let* ((exec (apply #'monk-exec m (oref r program)
-                      (append (oref r args) (list :sudo (oref r sudo)))))
+                      (append (oref r args)
+                              (list :sudo (oref r sudo))
+                              (and (oref r timeout) (list :timeout (oref r timeout))))))
          (output (string-trim (monk-exec-output exec)))
          (failed (if (oref r failed-when)
                      (monk-command-predicate (oref r failed-when) exec)
@@ -1112,7 +1124,8 @@ and runs only as a watch action, so with :watch it is a handler."
    (unless :type list :slot unless-command :doc "(PROGRAM . ARGS); zero exit means kept.")
    (verify :type any :doc "(PROGRAM . ARGS) that must exit zero after the command, or a function of the machine that returns nil or a reason.")
    (changed-when :type any :doc "Function of the exec, or CELL over (rc) (stdout) (stderr): the command runs every pass and is repaired only when this holds.")
-   (failed-when :type any :doc "Function of the exec, or CELL over (rc) (stdout) (stderr): replaces the exit-code rule."))
+   (failed-when :type any :doc "Function of the exec, or CELL over (rc) (stdout) (stderr): replaces the exit-code rule.")
+   (timeout :type integer :doc "Seconds the command may run; `monk-exec-timeout' unless given."))
   :exclusive ((changed-when creates) (changed-when unless)))
 
 (monk-note-load 'monk-system)

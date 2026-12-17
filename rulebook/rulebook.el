@@ -82,6 +82,7 @@
 (require 'monk-inventory)
 (require 'monk-dev)
 (require 'monk-detach)
+(require 'monk-cell)
 (require 'vc-git)
 
 (defgroup rulebook nil
@@ -173,8 +174,11 @@ installs it by content (`monk-file :source') works on any machine."
 ;; a `defvar' here, a `setq' in the monastery's data file.
 
 (defvar monastery-rules nil
-  "The rules in force, in the order they run: a list of symbols.
-Each names rules/NAME.el under the monastery or the rulebook.")
+  "The rules in force, in the order they run.
+Each entry is a symbol, naming rules/NAME.el under the monastery or
+the rulebook, or (NAME :when GUARD) to run the rule on the machines
+where GUARD, a CELL form or a CEL string, is true: a dotfiles rule
+that stays off a machine fed by rsync, a build rule for one class.")
 
 (defvar monastery-leader-class 'leader
   "The inventory class of the one machine that keeps the reference copies.
@@ -271,9 +275,34 @@ Return the file."
       (error "Rulebook: %s defines neither rule-%s nor rule-%s-sudo" (abbreviate-file-name file) name name))
     file))
 
+(defun rulebook-rule-name (entry)
+  "Return the rule name of ENTRY of `monastery-rules'.
+ENTRY is a symbol or (NAME . PLIST)."
+  (if (consp entry) (car entry) entry))
+
+(defun rulebook-rule-guard (entry)
+  "Return the :when guard of ENTRY of `monastery-rules', or nil for none."
+  (and (consp entry) (plist-get (cdr entry) :when)))
+
+(defun rulebook-rule-names ()
+  "Return the names of the rules in force, in order."
+  (mapcar #'rulebook-rule-name monastery-rules))
+
+(defun rulebook-rule-in-force-p (name)
+  "Return non-nil when a rule called NAME is in `monastery-rules'.
+Guarded or not."
+  (and (memq name (rulebook-rule-names)) t))
+
+(defun rulebook-rule-applies-p (entry machine)
+  "Return non-nil when ENTRY of `monastery-rules' runs on MACHINE.
+No guard, or a true one."
+  (let ((guard (rulebook-rule-guard entry)))
+    (or (null guard)
+        (and (monk-cell-eval machine (monk-cell-guard guard)) t))))
+
 (defun rulebook-load-rules ()
   "Load every rule in `monastery-rules'.  Return their files, in order."
-  (mapcar #'rulebook-load-rule monastery-rules))
+  (mapcar #'rulebook-load-rule (rulebook-rule-names)))
 
 (defun rulebook-rule-loaded-p (name)
   "Return non-nil when rule NAME has a function for either scope."
@@ -281,17 +310,20 @@ Return the file."
 
 (defun rulebook-run-rules (machine scope)
   "Call the SCOPE function of every rule in force for MACHINE, in order.
-Inside a policy.  A rule with no function for SCOPE is passed over.
+Inside a policy.  A rule with no function for SCOPE is passed over, and
+so is one whose :when guard is false on MACHINE.
 A rule with no function at all is loaded first: `monastery-rules' can
 gain a name while the agent runs, and the agent's stale check reloads
 only files it saw load before, so the first compile that meets the
 name loads the file, which puts it under that check from then on."
-  (dolist (name monastery-rules)
-    (unless (rulebook-rule-loaded-p name)
-      (rulebook-load-rule name))
-    (let ((function (rulebook-rule-function name scope)))
-      (when function
-        (funcall function machine)))))
+  (dolist (entry monastery-rules)
+    (let ((name (rulebook-rule-name entry)))
+      (unless (rulebook-rule-loaded-p name)
+        (rulebook-load-rule name))
+      (when (rulebook-rule-applies-p entry machine)
+        (let ((function (rulebook-rule-function name scope)))
+          (when function
+            (funcall function machine)))))))
 
 ;;;; Helpers rules share
 
@@ -496,6 +528,21 @@ autopilot, converges in full every hour; `C-c' stops.
   (rulebook-agent-prepare)
   (message "rulebook: local policy only; C-c stops")
   (monk-agent-main #'rulebook-policy/user))
+
+(defun rulebook-enroll-batch ()
+  "Batch entry point on a machine fed by push: install its agent.
+Converges `rulebook-policy/local-agent' for this machine under the
+Emacs that runs this, with Monk's own directory as the load path, and
+exits non-zero when that failed.  The sync rule of the machine that
+pushes runs it over ssh once, when no agent answers here."
+  (require 'monk-agent)
+  (let* ((monk-agent-emacs (expand-file-name invocation-name invocation-directory))
+         (monk-agent-load-path (file-name-directory (locate-library "monk")))
+         (monk-agent-full-interval 3600)
+         (run (monk-converge (monk-local-machine) #'rulebook-policy/local-agent)))
+    (monk-run-report run)
+    (unless (monk-run-ok-p run)
+      (kill-emacs 1))))
 
 (defun rulebook-agent-environment ()
   "Return the environment an agent job needs: where the monastery is."

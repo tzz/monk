@@ -34,7 +34,7 @@ PLIST may hold :when GUARD to limit a plugin to some Macs.")
   "SwiftBar's plugin directory, the plugins, and the app open, on a Mac M."
   (when (monk-class-p m 'darwin)
     (let ((plugins (monk-machine-expand m rule-swiftbar-directory))
-          (brew (and (memq 'packages monastery-rules) (boundp 'rule-packages-brew-name)
+          (brew (and (rulebook-rule-in-force-p 'packages) (boundp 'rule-packages-brew-name)
                      (list (symbol-value 'rule-packages-brew-name)))))
       (monk-directory plugins :mode #o755 :tags '(swiftbar))
       ;; SwiftBar asks for a plugin directory on first start; set it so it

@@ -71,6 +71,7 @@
 (require 'monk)
 (require 'monk-system)
 (require 'monk-file)
+(require 'monk-sync)
 ;; the emacsclient that reaches the user's session, as the upgrades use it
 (require 'monk-updates)
 
@@ -286,6 +287,10 @@ Return FILE."
    (push :initarg :push
          :initform t
          :documentation "Whether `monk-dev-push' pushes this checkout.")
+   (received :initarg :received
+             :initform nil
+             :documentation "The checkout arrives by push from another machine (`monk-git-push').
+Never cloned, pulled or pushed from here; absent means skipped until it arrives.")
    (load-path :initarg :load-path
               :initform nil
               :documentation "Subdirectories Emacs loads the project from; \"\" is the checkout."))
@@ -385,6 +390,13 @@ will go, they are not changes on their own."
               (setq changes (plist-put changes :ahead ahead)))))
         changes))))
 
+(cl-defmethod monk-resource-skip-reason ((r monk-checkout-resource) (m monk-machine))
+  "A received checkout that has not arrived yet is skipped, not cloned."
+  (or (cl-call-next-method)
+      (and (oref r received)
+           (not (monk-git-checkout-p (monk-machine-path m (oref r name) (oref r sudo))))
+           (format "%s waits for a push from elsewhere" (oref r name)))))
+
 (cl-defmethod monk-check ((r monk-checkout-resource) (m monk-machine))
   (let* ((state (monk--git-local-state r m))
          (branch (nth 1 state))
@@ -396,9 +408,11 @@ will go, they are not changes on their own."
     (monk-checkout--changes r m state remote-head)))
 
 (cl-defmethod monk-check-prepare ((r monk-checkout-resource) (m monk-machine))
-  "The `ls-remote' of the branch's own upstream, when R on M is cloned and pulls."
+  "The `ls-remote' of the branch's own upstream, when R on M is cloned and pulls.
+A received checkout asks no remote: nil, and `monk-check' reads the
+tree alone."
   (pcase-let ((`(,full ,branch . ,cloned) (monk--git-local-state r m)))
-    (and cloned (oref r update)
+    (and cloned (oref r update) (not (oref r received))
          (pcase-let ((`(,remote . ,remote-branch) (monk-checkout--upstream r m branch)))
            (list vc-git-program "ls-remote" remote (format "refs/heads/%s" remote-branch)
                  :directory (monk-machine-local-path full))))))
@@ -540,16 +554,20 @@ conflict aborts and says which files."
    (pull :type boolean :default t :slot update
          :doc "Update on each run.  Nil leaves the checkout alone; status and push still see it.")
    (push :type boolean :default t :doc "Whether U pushes this checkout.")
+   (received :type boolean :doc "Pushed here from another machine: never cloned, pulled or pushed from here; skipped while absent.")
    (load-path :type list :doc "Subdirectories Emacs loads the project from, in order; \"\" is the checkout."))
   :init ((unless (plist-get args :branch)
            (signal 'monk-argument-error (list (format "monk-checkout %s: :branch is required" path))))
          (unless (plist-get args :project)
            (setq args (plist-put args :project (file-name-nondirectory (directory-file-name path)))))))
 
-(defun monk-dev-resources (projects machine)
+(defun monk-dev-resources (projects machine &optional received)
   "Add a `monk-checkout' for every checkout of PROJECTS that MACHINE has.
 Call it inside a policy.  A worktree requires its main checkout when
-that is in the same set.  Return the resources, in order."
+that is in the same set.  With RECEIVED, every checkout is one another
+machine pushes here (`monk-dev-push-resources' on that machine): never
+cloned, pulled or pushed from MACHINE, skipped while absent.  Return
+the resources, in order."
   (let* ((checkouts (monk-dev-checkouts projects machine))
          (paths (mapcar (lambda (c) (plist-get c :path)) checkouts)))
     (mapcar (lambda (c)
@@ -558,14 +576,51 @@ that is in the same set.  Return the resources, in order."
                              :project (plist-get c :project)
                              :worktree-of (plist-get c :worktree-of)
                              :after (plist-get c :after)
-                             :pull (plist-get c :pull)
-                             :push (plist-get c :push)
+                             :pull (and (not received) (plist-get c :pull))
+                             :push (and (not received) (plist-get c :push))
+                             :received (and received t)
                              :load-path (plist-get c :load-path)
                              :require (and (plist-get c :worktree-of)
                                            (member (plist-get c :worktree-of) paths)
                                            (list (plist-get c :worktree-of)))
                              :tags '(dev)))
             checkouts)))
+
+(defun monk-dev-remote-path (path)
+  "Return PATH as a git scp-style destination wants it: relative to the home.
+`~/x' is `x'; an absolute path stays; anything else is taken as
+relative already."
+  (cond ((string-prefix-p "~/" path) (substring path 2))
+        ((equal path "~") ".")
+        (t path)))
+
+(defun monk-dev-push-resources (projects from to host &rest keys)
+  "Add a `monk-git-push' from FROM to TO for every project both have.
+Call it inside a policy of FROM, the machine that works on the code.
+TO is the inventory machine that receives its checkouts (its policy
+makes them with `monk-dev-resources' RECEIVED), HOST the name ssh
+knows it by.  A project TO has and FROM does not is skipped with a
+log line: nothing to push from.  KEYS go to every push: :reachable,
+:transport.  Return the resources, in order."
+  (declare (indent 3))
+  (let ((mine (monk-dev-checkouts projects from))
+        (out nil))
+    (dolist (theirs (monk-dev-checkouts projects to))
+      (let ((source (seq-find (lambda (c) (equal (plist-get c :project) (plist-get theirs :project))) mine)))
+        (if (null source)
+            (monk-log 'warn "dev: %s has no checkout of %s to push to %s" (oref from name)
+                      (plist-get theirs :project) host)
+          (push (apply #'monk-git-push
+                       (format "%s to %s" (plist-get theirs :project) host)
+                       (plist-get source :path)
+                       (concat host ":" (monk-dev-remote-path (plist-get theirs :path)))
+                       :branch (plist-get source :branch)
+                       :remote-branch (plist-get theirs :branch)
+                       :project (plist-get theirs :project)
+                       :tags '(dev push)
+                       keys)
+                out))))
+    (nreverse out)))
 
 (defun monk-dev-resources-p (resources)
   "Return the `monk-checkout' resources among RESOURCES."

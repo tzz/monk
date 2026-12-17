@@ -54,7 +54,7 @@ a socket then always answers, at a new path that launchd learns."
   (when (monk-class-p m 'darwin)
     (let ((wrapper (rule-ssh-agent-wrapper-path))
           (source (rulebook-file rule-ssh-agent-wrapper-name))
-          (brew (and (memq 'packages monastery-rules) (boundp 'rule-packages-brew-name)
+          (brew (and (rulebook-rule-in-force-p 'packages) (boundp 'rule-packages-brew-name)
                      (list (symbol-value 'rule-packages-brew-name)))))
       (monk-file wrapper :source source :mode #o755
                  :require (list (rulebook-state-directory-resource))
