@@ -10923,7 +10923,8 @@ their names apart."
         (insert ";; -*- lexical-binding: t; -*-\n"
                 "(setq monastery-rules '((dotfiles :when (not (class pushed))) dev (emacs-source :when (class pushed)) sync))\n"
                 "(setq monastery-leader-class 'leader monastery-ssh-class 'mine)\n"
-                "(setq monastery-emacs-checkout \"~/source/emacs/emacs\" monastery-emacs-source-debs '(\"libsqlite3-dev\" \"libtree-sitter-dev\"))\n"))
+                "(setq monastery-emacs-checkout \"~/source/emacs/emacs\" monastery-emacs-source-debs '(\"libsqlite3-dev\" \"libtree-sitter-dev\"))\n"
+                "(setq monastery-state-directory '(((class pushed) . \"/scratch/monk\")))\n"))
       (with-temp-file (concat monastery "projects.el")
         (insert ";; -*- lexical-binding: t; -*-\n"
                 "(setq monastery-projects\n"
@@ -10959,7 +10960,14 @@ their names apart."
                               "   (when (equal (oref r name) \"emacs source build\")"
                               "     (princ (format \"build timeout %S require %S unless %s\\n\" (oref r timeout)"
                               "                    (mapcar (function monk-ref-name) (monk-resource-refs r 'require))"
-                              "                    (string-replace \"\\n\" \" ; \" (car (last (oref r unless-command)))))))))")))
+                              "                    (string-replace \"\\n\" \" ; \" (car (last (oref r unless-command))))))))"
+                              " (let ((units (monk-compile (monk-test--m \"box\" monk-test--deb) #'rulebook-policy/local-agent)))"
+                              "   (dolist (r units)"
+                              "     (when (equal (oref r name) monk-agent-service-name)"
+                              "       (princ (format \"unit env %s\\n\" (string-join (seq-filter (lambda (l) (string-prefix-p \"Environment=\" l)) (split-string (oref r content) \"\\n\")) \" \"))))))"
+                              " (let ((units (monk-compile (monk-test--m \"laptop\" monk-test--mac) #'rulebook-policy/local-agent)))"
+                              "   (dolist (r units)"
+                              "     (princ (format \"laptop unit env %S\\n\" (alist-get 'EnvironmentVariables (oref r plist)))))))")))
              (lines (split-string (cdr result) "\n" t)))
         (should (= 0 (car result)))
         ;; the rsync, per destination
@@ -10980,7 +10988,13 @@ their names apart."
           (should (string-match-p "require (\"monastery → work\" \"monk to box\")" command))
           (should (string-match-p "MONASTERY=\"\\$HOME/.config/monk/monastery\"" command))
           (should (string-match-p "MONK=\"\\$HOME/source/emacs/monk\"" command))
+          (should (string-match-p "export MONK_HOME=/scratch/monk ;" command))
           (should (string-match-p "-f rulebook-enroll-batch" command)))
+        ;; the box's units carry the state directory; the laptop's job does not
+        (should (seq-find (lambda (l) (string-match-p "\\`unit env Environment=HOME=%h Environment=MONASTERY=.* Environment=MONK_HOME=/scratch/monk\\'" l)) lines))
+        (let ((laptop (seq-find (lambda (l) (string-prefix-p "laptop unit env" l)) lines)))
+          (should laptop)
+          (should-not (string-match-p "MONK_HOME" laptop)))
         (should-not (seq-find (lambda (l) (string-prefix-p "command agent → other" l)) lines))
         ;; the box's own policy: received checkouts, no dotfile links
         (should (member "boxcheckout ~/source/notes received t pull nil" lines))

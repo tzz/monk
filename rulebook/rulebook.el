@@ -203,6 +203,21 @@ See `monk-updates-emacs-setup-file'.")
   "Package names, as regexps, that pending-update checks leave out.
 See `monk-updates-exclude'.")
 
+(defvar monastery-state-directory nil
+  "Where a machine's agent keeps Monk's state: (GUARD . DIRECTORY) entries.
+The first GUARD, a CELL form or a CEL string, that holds for the
+machine names its directory; it goes into the agent's environment as
+$MONK_HOME.  Nil, or no match, leaves Monk's default under the home.
+For a home on a network share that several machines mount, a
+directory on local disk, the same string on each, keeps their
+agents' pids, sockets, ledgers and load-path files apart.")
+
+(defun rulebook-state-directory-for (machine)
+  "Return the state directory `monastery-state-directory' names for MACHINE.
+Nil when no entry holds."
+  (cdr (seq-find (lambda (entry) (monk-cell-eval machine (monk-cell-guard (car entry))))
+                 monastery-state-directory)))
+
 ;;;; Loading the monastery
 
 (defvar rulebook--monastery-loaded nil
@@ -327,10 +342,13 @@ name loads the file, which puts it under that check from then on."
 
 ;;;; Helpers rules share
 
-(defconst rulebook-state-directory "~/.local/share/monk"
-  "Monk's user state directory on every machine.
-Rules put what they install there.
-The same place `monk-dev-load-path-file' and the agent's ledger use.")
+(defun rulebook-state-directory ()
+  "Return Monk's state directory on this machine, as a resource name.
+`monk-home-directory', so $MONK_HOME moves it: the agent's ledger, the
+load-path file, and what rules install (a wrapper, an install script)
+go together.  `~/' form where it is under the home, so a name reads
+the same on every machine without a setting."
+  (abbreviate-file-name (directory-file-name (monk-home-directory))))
 
 (defvar monk--compile-resources)
 
@@ -338,14 +356,15 @@ The same place `monk-dev-load-path-file' and the agent's ledger use.")
   "Add the `monk-directory' for `rulebook-state-directory' once per compile.
 Return its name, for a `:require'.  Several rules install files there;
 a second resource of the same name would fail the compile."
-  (unless (seq-find (lambda (r) (equal (oref r name) rulebook-state-directory)) monk--compile-resources)
-    (monk-directory rulebook-state-directory :tags '(monk)))
-  rulebook-state-directory)
+  (let ((directory (rulebook-state-directory)))
+    (unless (seq-find (lambda (r) (equal (oref r name) directory)) monk--compile-resources)
+      (monk-directory directory :tags '(monk)))
+    directory))
 
 (defun rulebook-state-file (name)
   "Return the path of NAME under `rulebook-state-directory'.
 The form a resource name takes."
-  (concat rulebook-state-directory "/" name))
+  (concat (rulebook-state-directory) "/" name))
 
 (defun rulebook-https-repo (repo)
   "Rewrite ssh REPO to https, for hosts without the deploy key.
@@ -536,33 +555,40 @@ Emacs that runs this, with Monk's own directory as the load path, and
 exits non-zero when that failed.  The sync rule of the machine that
 pushes runs it over ssh once, when no agent answers here."
   (require 'monk-agent)
+  ;; the inventory's machine for this host, not a bare local one: the
+  ;; state directory and the classes come from the inventory
   (let* ((monk-agent-emacs (expand-file-name invocation-name invocation-directory))
          (monk-agent-load-path (file-name-directory (locate-library "monk")))
          (monk-agent-full-interval 3600)
-         (run (monk-converge (monk-local-machine) #'rulebook-policy/local-agent)))
+         (run (monk-converge (rulebook-self) #'rulebook-policy/local-agent)))
     (monk-run-report run)
     (unless (monk-run-ok-p run)
       (kill-emacs 1))))
 
-(defun rulebook-agent-environment ()
-  "Return the environment an agent job needs: where the monastery is."
-  (list (cons rulebook-monastery-environment-variable
-              (directory-file-name (rulebook-monastery-directory)))))
+(defun rulebook-agent-environment (&optional machine)
+  "Return the environment an agent job on MACHINE needs, an alist.
+Where the monastery is, and the state directory when
+`monastery-state-directory' names one for MACHINE."
+  (let ((state (and machine (rulebook-state-directory-for machine))))
+    (append (list (cons rulebook-monastery-environment-variable
+                        (directory-file-name (rulebook-monastery-directory))))
+            (and state (list (cons monk-home-environment-variable state))))))
 
 (defun rulebook-policy/local-agent (m)
   "Policy that installs the agent running `rulebook-local-agent' on M.
 A launchd user agent on macOS, systemd user units elsewhere; both get
-the monastery in their environment."
+the monastery, and the state directory when M has one, in their
+environment."
   (require 'monk-agent)
   (let ((monk-agent-policy-file (concat rulebook-directory "rulebook.el")))
     (if (monk-class-p m 'darwin)
         ;; the library, not `load-file-name': this runs from a plan, not a load
         (monk-agent-launchd-units :policy-file monk-agent-policy-file
                                   :function "rulebook-local-agent"
-                                  :environment (rulebook-agent-environment))
+                                  :environment (rulebook-agent-environment m))
       (monk-agent-units :user t
                         :function "rulebook-local-agent"
-                        :environment (rulebook-agent-environment)))))
+                        :environment (rulebook-agent-environment m)))))
 
 ;;;###autoload
 (defun rulebook-install-local-agent ()
@@ -575,7 +601,7 @@ the monastery named in its environment."
   (let ((monk-agent-emacs (or (executable-find "emacs") monk-agent-emacs))
         (monk-agent-load-path (file-name-directory (locate-library "monk")))
         (monk-agent-full-interval 3600))
-    (monk-run-report (monk-plan (monk-local-machine) #'rulebook-policy/local-agent))))
+    (monk-run-report (monk-plan (rulebook-self) #'rulebook-policy/local-agent))))
 
 ;;;; Load
 

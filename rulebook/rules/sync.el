@@ -226,22 +226,28 @@ agent on the destination skips a checkout that is not there yet."
             (push (oref r name) essential)))))
     (nreverse essential)))
 
-(defun rulebook-sync-bootstrap-script (monk-path)
-  "Return the shell an enrolled destination runs once to start its agent.
+(defun rulebook-sync-bootstrap-script (monk-path machine)
+  "Return the shell MACHINE, an enrolled destination, runs once for its agent.
 MONK-PATH is its Monk checkout, `~/' allowed.  The system Emacs runs
-`rulebook-enroll-batch' from that checkout with the pushed monastery;
-the units it installs name the same Emacs and the same paths."
+`rulebook-enroll-batch' from that checkout with the pushed monastery,
+and with the state directory `monastery-state-directory' names for
+MACHINE when it names one; the units it installs name the same Emacs,
+the same paths and the same environment."
   ;; a `~/' path becomes "$HOME/..." for the remote shell to expand; an
   ;; absolute one is quoted as it is
   (let ((monk (if (string-prefix-p "~/" monk-path)
                   (concat "\"$HOME/" (substring monk-path 2) "\"")
-                (shell-quote-argument monk-path))))
+                (shell-quote-argument monk-path)))
+        (state (rulebook-state-directory-for machine)))
     (format "set -e
 export MONASTERY=\"$HOME/%s\"
-MONK=%s
+%sMONK=%s
 EMACS=$(command -v emacs) || { echo 'no emacs on PATH' >&2; exit 2; }
 \"$EMACS\" --batch --no-site-file -L \"$MONK/lisp\" -L \"$MONK/rulebook\" -l rulebook -f %s
-" monastery-sync-monastery-path monk rulebook-sync-enroll-batch-function)))
+"
+            monastery-sync-monastery-path
+            (if state (format "export %s=%s\n" monk-home-environment-variable (shell-quote-argument state)) "")
+            monk rulebook-sync-enroll-batch-function)))
 
 (defun rulebook-sync--enroll (host label pushes)
   "Add the enrollment command for HOST, named for LABEL, after PUSHES.
@@ -256,7 +262,7 @@ is offline, not failed."
                               host rulebook-sync-project-monk))))
       (let ((ssh (append (monk-rsync-transport-words monk-rsync-default-transport) (list host))))
         (monk-command (rulebook-sync-name "agent" label) (car ssh)
-                      :args (append (cdr ssh) (list (rulebook-sync-bootstrap-script monk-path)))
+                      :args (append (cdr ssh) (list (rulebook-sync-bootstrap-script monk-path machine)))
                       :unless (append ssh (list (format "systemctl --user is-active --quiet %s" rulebook-sync-agent-service)))
                       :network host
                       :require pushes
