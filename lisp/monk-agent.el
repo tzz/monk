@@ -1352,19 +1352,23 @@ service gets), and common keys.  Call inside a policy."
   (let* ((user (plist-get args :user))
          (socket (if (plist-member args :socket) (plist-get args :socket) t))
          (dir (if user monk-systemd-user-unit-directory monk-systemd-unit-directory))
-         (sudo (not user)))
-    (monk-systemd-unit monk-agent-service-name
-                       :content (monk-agent-service-unit user (plist-get args :function)
-                                                         (plist-get args :environment))
-                       :enabled t :started t :user-unit user :sudo sudo)
+         (sudo (not user))
+         (common (monk--common-initargs args)))
+    (apply #'monk-systemd-unit monk-agent-service-name
+           :content (monk-agent-service-unit user (plist-get args :function)
+                                             (plist-get args :environment))
+           :enabled t :started t :user-unit user :sudo sudo
+           common)
     (when socket
-      (monk-file (concat dir monk-agent-template-name)
-                 :content (monk-agent-template-unit) :sudo sudo)
-      (monk-systemd-unit monk-agent-socket-name
-                         :content (monk-agent-socket-unit user)
-                         :enabled t :started t :user-unit user :sudo sudo
-                         :watch (list (concat dir monk-agent-template-name))
-                         :watch-action 'daemon-reload))))
+      (apply #'monk-file (concat dir monk-agent-template-name)
+             :content (monk-agent-template-unit) :sudo sudo
+             common)
+      (apply #'monk-systemd-unit monk-agent-socket-name
+             :content (monk-agent-socket-unit user)
+             :enabled t :started t :user-unit user :sudo sudo
+             :watch (list (concat dir monk-agent-template-name))
+             :watch-action 'daemon-reload
+             common))))
 
 ;;;; Query endpoint (socket activated, one process per connection)
 

@@ -10996,11 +10996,15 @@ their names apart."
                               "   (when (equal (oref r name) \"emacs source build\")"
                               "     (princ (format \"build timeout %S require %S unless %s\\n\" (oref r timeout)"
                               "                    (mapcar (function monk-ref-name) (monk-resource-refs r 'require))"
-                              "                    (string-replace \"\\n\" \" ; \" (car (last (oref r unless-command))))))))"
-                              " (let ((units (monk-compile (monk-test--m \"box\" monk-test--deb) #'rulebook-policy/local-agent)))"
+                              "                    (string-replace \"\\n\" \" ; \" (car (last (oref r unless-command)))))))"
+                              "   (when (equal (oref r name) monk-agent-service-name)"
+                              "     (princ (format \"own unit order %S exec %s\\n\" (oref r order)"
+                              "                    (seq-find (lambda (l) (string-prefix-p \"ExecStart=\" l)) (split-string (oref r content) \"\\n\"))))))"
+                              " (let ((units (monk-compile (monk-test--m \"box\" monk-test--deb) #'rulebook-local-agent-resources)))"
                               "   (dolist (r units)"
                               "     (when (equal (oref r name) monk-agent-service-name)"
-                              "       (princ (format \"unit env %s\\n\" (string-join (seq-filter (lambda (l) (string-prefix-p \"Environment=\" l)) (split-string (oref r content) \"\\n\")) \" \"))))))"
+                              "       (princ (format \"unit env %s\\n\" (string-join (seq-filter (lambda (l) (string-prefix-p \"Environment=\" l)) (split-string (oref r content) \"\\n\")) \" \")))"
+                              "       (princ (format \"unit exec %s\\n\" (seq-find (lambda (l) (string-prefix-p \"ExecStart=\" l)) (split-string (oref r content) \"\\n\")))))))"
                               " (let ((units (monk-compile (monk-test--m \"laptop\" monk-test--mac) #'rulebook-policy/local-agent)))"
                               "   (dolist (r units)"
                               "     (princ (format \"laptop unit env %S\\n\" (alist-get 'EnvironmentVariables (oref r plist)))))))")))
@@ -11028,6 +11032,19 @@ their names apart."
           (should (string-match-p "-f rulebook-enroll-batch" command)))
         ;; the box's units carry the state directory; the laptop's job does not
         (should (seq-find (lambda (l) (string-match-p "\\`unit env Environment=HOME=%h Environment=MONASTERY=.* Environment=MONK_HOME=/scratch/monk\\'" l)) lines))
+        ;; the box keeps its own units inside its user policy, first in
+        ;; the run, with the ExecStart the bootstrap under the same Emacs
+        ;; writes; the laptop, not enrolled, does not
+        (should (member "box user systemd-unit monk-agent.service" lines))
+        (should (member "box user systemd-unit monk-agent.socket" lines))
+        (let ((own (seq-find (lambda (l) (string-prefix-p "own unit order" l)) lines))
+              (bootstrap (seq-find (lambda (l) (string-prefix-p "unit exec" l)) lines)))
+          (should own)
+          (should (string-prefix-p "own unit order first exec ExecStart=" own))
+          (should (equal (string-remove-prefix "own unit order first exec " own)
+                         (string-remove-prefix "unit exec " bootstrap)))
+          (should (string-match-p "-l .*rulebook/rulebook.el -f rulebook-local-agent\\'" own)))
+        (should-not (seq-find (lambda (l) (string-match-p "\\`laptop user \\(systemd-unit\\|launchd\\)" l)) lines))
         (let ((laptop (seq-find (lambda (l) (string-prefix-p "laptop unit env" l)) lines)))
           (should laptop)
           (should-not (string-match-p "MONK_HOME" laptop)))

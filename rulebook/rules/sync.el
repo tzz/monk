@@ -155,12 +155,16 @@ destination's checkout lines without connecting to it."
       (oset machine classes (monk-hard-classes machine)))
     machine))
 
+(defun rulebook-sync-enroll-guard-p (machine)
+  "Return non-nil when `monastery-sync-enroll-guard' holds for MACHINE."
+  (and monastery-sync-enroll-guard
+       (monk-cell-eval machine (monk-cell-guard monastery-sync-enroll-guard))
+       t))
+
 (defun rulebook-sync-enrolled-p (host)
   "Return the inventory machine of HOST when this machine keeps it enrolled."
   (let ((machine (rulebook-sync-machine host)))
-    (and machine monastery-sync-enroll-guard
-         (monk-cell-eval machine (monk-cell-guard monastery-sync-enroll-guard))
-         machine)))
+    (and machine (rulebook-sync-enroll-guard-p machine) machine)))
 
 (defun rulebook-sync-source-p (machine)
   "Return non-nil when `monastery-sync-source' exists on MACHINE."
@@ -305,10 +309,21 @@ first part is copied by the second in the same run."
   "Local policy plus sync to the default destinations, for M."
   (funcall (rulebook-policy/agent-for (rulebook-sync-destinations)) m))
 
-(defun rule-sync (_m)
-  "Nothing in the user policy itself: the sync is its own policy, around it.
-The rule exists so the sync commands and entries load with the monastery."
-  nil)
+(defun rule-sync (m)
+  "On an enrolled machine, its own agent units; elsewhere nothing.
+The sync itself is its own policy, around the user policy
+\(`rulebook-policy/agent-for'); the rule is in the list so the sync
+commands and entries load with the monastery.
+
+A machine `monastery-sync-enroll-guard' holds for got its agent from
+the bootstrap the pushing machine ran, and that runs again only when
+no agent answers.  So the agent on M keeps the units itself: the
+resources of `rulebook-policy/local-agent' for the Emacs that runs
+it, first in the run.  A changed unit text, or a unit file another
+machine wrote into a shared home, is written, loaded and restarted
+into from inside the run, and the new agent converges the rest."
+  (when (rulebook-sync-enroll-guard-p m)
+    (rulebook-local-agent-resources m :order 'first :tags '(sync enroll))))
 
 ;;;; Commands
 
