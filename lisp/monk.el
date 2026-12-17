@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-16.1"
+(defconst monk-build "2026-12-17.1"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -4800,6 +4800,11 @@ the report shows them elsewhere."
           (:checkout (push (format "checkout %s → %s" (car value) (cadr value)) parts))
           (:behind (push (format "fast-forward to %s" (if (stringp value) (substring value 0 (min 8 (length value))) value)) parts))
           (:submodules (push (format "submodules to their pointers: %s" (string-join value " ")) parts))
+          (:push (push (format "push %s → %s"
+                               (if (stringp (car value)) (substring (car value) 0 (min 8 (length (car value)))) (car value))
+                               (substring (cadr value) 0 (min 8 (length (cadr value)))))
+                       parts))
+          (:diverged (push (format "%s is not in this history" (substring value 0 (min 8 (length value)))) parts))
           (:worktree (push (format "worktree of %s (%s)" (car value) (cadr value)) parts))
           (:ahead (push (format "rebase %d local commit%s onto it" value (if (eql value 1) "" "s")) parts))
           (:dirty (push (format "%d uncommitted (%s): skip" (length value)

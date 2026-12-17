@@ -1316,6 +1316,99 @@ repository is the case."
               (should (equal second (sub-head clone))))
             (should (eq 'kept (monk-test-status (monk-test-converge (lambda (_m) (monk-git clone parent :branch "main" :submodules t))) clone)))))))))
 
+(ert-deftest monk-test-git-push-keeps-a-host-checkout ()
+  "A checkout on a host that cannot pull is kept at the local tip by
+pushing: first contact makes the repository with updateInstead, a
+local commit is pushed and the host's tree follows, a dirty tree or a
+history the host made alone is a skip with the reason, a branch switch
+on the host pushes the branch first.  The host is this machine behind
+a fake ssh that runs the command here."
+  (skip-unless (executable-find "git"))
+  (require 'monk-sync)
+  (monk-test-with-tmpdir dir
+    (let* ((fakessh (concat dir "fakessh"))
+           (local (concat dir "local"))
+           (remote (concat dir "remote/co"))
+           (name "co to box")
+           ;; "box" is not a host anywhere: no offline probe for it
+           (monk-network-probe nil)
+           (process-environment (append monk-test-git-identity process-environment)))
+      ;; the fake ssh drops the options and the host and runs the command here
+      (with-temp-file fakessh
+        (insert "#!/bin/sh\n"
+                "while [ $# -gt 0 ]; do case $1 in -o|-p|-l|-i) shift 2;; -*) shift;; *) break;; esac; done\n"
+                "shift\nexec sh -c \"$*\"\n"))
+      (set-file-modes fakessh #o755)
+      (make-directory local)
+      (monk-test-git local "init" "-q" "-b" "main")
+      (cl-flet ((commit (repo text message)
+                  (with-temp-file (concat repo "/f") (insert text))
+                  (monk-test-git repo "add" "f")
+                  (monk-test-git repo "commit" "-q" "-m" message))
+                (remote-f () (with-temp-buffer (insert-file-contents (concat remote "/f")) (buffer-string)))
+                (converge (&rest keys)
+                  (let ((run (monk-test-converge
+                              (lambda (_m) (apply #'monk-git-push name local (concat "box:" remote)
+                                                  :transport (list fakessh) keys)))))
+                    (monk-test-result run name))))
+        (commit local "1" "one")
+        ;; first contact
+        (let ((result (converge)))
+          (should (eq 'repaired (monk-result-status result)))
+          (should (equal (list "box" remote) (plist-get (monk-result-changes result) :create)))
+          (should (string-match-p "\\`created box:.*, pushed [0-9a-f]\\{8\\} (one)\\'" (monk-result-comment result)))
+          (should (equal "1" (remote-f)))
+          (should (equal "main" (monk-test-git remote "rev-parse" "--abbrev-ref" "HEAD")))
+          (should (equal "updateInstead" (monk-test-git remote "config" "receive.denyCurrentBranch"))))
+        (should (eq 'kept (monk-result-status (converge))))
+        ;; a local commit moves the host's tree
+        (commit local "2" "two")
+        (let ((result (converge)))
+          (should (eq 'repaired (monk-result-status result)))
+          (should (equal 2 (length (plist-get (monk-result-changes result) :push))))
+          (should (string-match-p "\\`pushed [0-9a-f]\\{8\\} (two)\\'" (monk-result-comment result)))
+          (should (equal "2" (remote-f))))
+        ;; the host edited a file: nothing is pushed over it
+        (with-temp-file (concat remote "/f") (insert "edited on the box"))
+        (commit local "3" "three")
+        (let ((result (converge)))
+          (should (eq 'skipped (monk-result-status result)))
+          (should (equal '("M f") (plist-get (monk-result-changes result) :dirty)))
+          (should (string-match-p "\\`1 uncommitted on box (M f); not pushed\\'" (monk-result-comment result)))
+          (should (equal "edited on the box" (remote-f))))
+        ;; the host committed on its own: a history not from here, skipped
+        (monk-test-git remote "commit" "-q" "-am" "box edit")
+        (let ((result (converge)))
+          (should (eq 'skipped (monk-result-status result)))
+          (should (plist-get (monk-result-changes result) :diverged))
+          (should (string-match-p "not in this history; not pushed\\'" (monk-result-comment result))))
+        ;; the host back on the pushed history: the pending commit lands
+        (monk-test-git remote "reset" "-q" "--hard" "HEAD~1")
+        (let ((result (converge)))
+          (should (eq 'repaired (monk-result-status result)))
+          (should (equal "3" (remote-f))))
+        ;; a repository the host cloned itself, with no updateInstead: the
+        ;; first push sets it and lands
+        (let ((own (concat dir "remote/own")))
+          (monk-test-git (concat dir "remote") "clone" "-q" local "own")
+          (commit local "4" "four")
+          (let* ((run (monk-test-converge
+                       (lambda (_m) (monk-git-push "own" local (concat "box:" own) :transport (list fakessh)))))
+                 (result (monk-test-result run "own")))
+            (should (eq 'repaired (monk-result-status result)))
+            (should (equal "updateInstead" (monk-test-git own "config" "receive.denyCurrentBranch")))
+            (should (equal "4" (with-temp-buffer (insert-file-contents (concat own "/f")) (buffer-string))))))
+        ;; the host must sit on another branch name: pushed there, checked out
+        (let ((result (converge :remote-branch "deploy")))
+          (should (eq 'repaired (monk-result-status result)))
+          (should (equal '("main" "deploy") (plist-get (monk-result-changes result) :checkout)))
+          (should (string-match-p "pushed .*, box checked out deploy\\'" (monk-result-comment result)))
+          (should (equal "deploy" (monk-test-git remote "rev-parse" "--abbrev-ref" "HEAD"))))
+        (should (eq 'kept (monk-result-status (converge :remote-branch "deploy"))))
+        ;; the plan line
+        (should (equal "push abcdef01 → 01234567"
+                       (monk-describe-changes '(:push ("abcdef0123456789" "0123456789abcdef")))))))))
+
 ;;;; Development and testbed checkouts: monk-dev
 
 (defconst monk-test-git-identity
@@ -1912,6 +2005,76 @@ variable."
               (should (equal '("efrit" "monk-dev") (mapcar #'car monk-dev-edit--projects))))
           (when (get-buffer monk-dev-edit-buffer-name)
             (kill-buffer monk-dev-edit-buffer-name)))))))
+
+(ert-deftest monk-test-dev-received-and-pushed-checkouts ()
+  "A machine that receives its checkouts (`monk-dev-resources' RECEIVED)
+neither clones nor pulls: absent is a skip that says so, present is
+kept as it is.  The machine that works on the code pushes every
+project both have (`monk-dev-push-resources'), to the receiver's path
+and branch; a project only the receiver has gives a log line and no
+resource.  A work box with no route to the forge is the case."
+  (skip-unless (executable-find "git"))
+  (require 'monk-dev)
+  (monk-test-with-tmpdir dir
+    (let* ((fakessh (concat dir "fakessh"))
+           (projects `(("lib" "git@example.com:x/lib.git"
+                        (development ,(concat dir "dev/lib") "main" :load-path "")
+                        (box ,(concat dir "box/lib") "main" :load-path ""))
+                       ("tool" "git@example.com:x/tool.git"
+                        (development ,(concat dir "dev/tool") "work")
+                        (box ,(concat dir "box/tool") "main"))
+                       ("only-there" "git@example.com:x/o.git"
+                        (box ,(concat dir "box/o") "main"))))
+           (dev (monk-test-machine))
+           (box (monk-test-machine))
+           (monk-network-probe nil)
+           (monk-log-level nil)
+           (process-environment (append monk-test-git-identity process-environment)))
+      (with-temp-file fakessh
+        (insert "#!/bin/sh\n"
+                "while [ $# -gt 0 ]; do case $1 in -o|-p|-l|-i) shift 2;; -*) shift;; *) break;; esac; done\n"
+                "shift\nexec sh -c \"$*\"\n"))
+      (set-file-modes fakessh #o755)
+      (monk-add-class dev 'development)
+      (monk-add-class box 'box)
+      (cl-flet ((push-policy (m) (monk-dev-push-resources projects m box "boxhost" :transport (list fakessh)))
+                (receive-policy (m) (monk-dev-resources projects m t))
+                (repo (path text)
+                  (make-directory path t)
+                  (monk-test-git path "init" "-q" "-b" (if (string-suffix-p "tool" path) "work" "main"))
+                  (with-temp-file (concat path "/f") (insert text))
+                  (monk-test-git path "add" "f")
+                  (monk-test-git path "commit" "-q" "-m" text)))
+        ;; the pushes, as compiled: the two projects both machines have
+        (let ((pushes (monk-compile dev #'push-policy)))
+          (should (equal '("lib to boxhost" "tool to boxhost") (mapcar (lambda (r) (oref r name)) pushes)))
+          (should (equal (concat "boxhost:" dir "box/tool") (oref (cadr pushes) destination)))
+          (should (equal "work" (oref (cadr pushes) branch)))
+          (should (equal "main" (oref (cadr pushes) remote-branch))))
+        ;; the receiver before anything arrived: skipped, nothing cloned
+        (let ((run (monk-converge box #'receive-policy)))
+          (should (eq 'skipped (monk-test-status run (concat dir "box/lib"))))
+          (should (string-match-p "waits for a push" (monk-result-comment (monk-test-result run (concat dir "box/lib")))))
+          (should-not (file-exists-p (concat dir "box/lib"))))
+        ;; the development checkouts exist and are pushed
+        (repo (concat dir "dev/lib") "lib one")
+        (repo (concat dir "dev/tool") "tool one")
+        (let ((run (monk-converge dev #'push-policy)))
+          (should (eq 'repaired (monk-test-status run "lib to boxhost")))
+          (should (eq 'repaired (monk-test-status run "tool to boxhost")))
+          (should (equal "main" (monk-test-git (concat dir "box/tool") "rev-parse" "--abbrev-ref" "HEAD")))
+          (should (equal "tool one" (with-temp-buffer (insert-file-contents (concat dir "box/tool/f")) (buffer-string)))))
+        ;; the receiver now: kept, nothing pulled, no remote asked
+        (let ((run (monk-converge box #'receive-policy)))
+          (should (eq 'kept (monk-test-status run (concat dir "box/lib"))))
+          (should (eq 'kept (monk-test-status run (concat dir "box/tool"))))
+          (should (eq 'skipped (monk-test-status run (concat dir "box/o")))))
+        ;; a new commit travels by the next push; the receiver stays kept
+        (with-temp-file (concat dir "dev/lib/f") (insert "lib two"))
+        (monk-test-git (concat dir "dev/lib") "commit" "-q" "-am" "lib two")
+        (should (eq 'repaired (monk-test-status (monk-converge dev #'push-policy) "lib to boxhost")))
+        (should (equal "lib two" (with-temp-buffer (insert-file-contents (concat dir "box/lib/f")) (buffer-string))))
+        (should (eq 'kept (monk-test-status (monk-converge box #'receive-policy) (concat dir "box/lib"))))))))
 
 (ert-deftest monk-test-dev-load-path-file ()
   "The load-path file lists (PROJECT . DIRECTORY) for every :load-path, home
@@ -10648,8 +10811,9 @@ rulebook's.  A missing monastery is an error that names the variable."
                 "(defun rule-mine-sudo (_m) (monk-file \"/etc/mine\" :content \"y\" :sudo t))\n"
                 "(provide 'rule-mine)\n"))
       (with-temp-file (concat monastery "files/monk-status.1h.sh") (insert "#!/bin/sh\n"))
+      ;; the private rule runs on the testbed alone: a guarded entry
       (with-temp-file (concat monastery "monastery.el")
-        (insert ";; -*- lexical-binding: t; -*-\n(setq monastery-rules '(dotfiles mine))\n"))
+        (insert ";; -*- lexical-binding: t; -*-\n(setq monastery-rules '(dotfiles (mine :when (class testbed))))\n"))
       (let* ((result (monk-test--rulebook-child
                       monastery
                       (concat "(progn " monk-test--rulebook-dump-form
@@ -10669,6 +10833,7 @@ rulebook's.  A missing monastery is an error that names the variable."
         (should (= 0 (car result)))
         (should (member "laptop user file ~/private-marker" lines))
         (should (member "box sudo file /etc/mine" lines))
+        (should-not (member "laptop sudo file /etc/mine" lines))
         (should-not (seq-find (lambda (l) (string-match-p "symlink ~/.gitconfig" l)) lines))
         (should (member (concat "status-file " monastery "files/monk-status.1h.sh") lines))
         (should (member (concat "agent-file " (monk-test--rulebook-directory) "files/ssh-agent-launchd.sh") lines))
@@ -10685,6 +10850,153 @@ rulebook's.  A missing monastery is an error that names the variable."
       (let ((result (monk-test--rulebook-child (concat dir "none/") "(princ \"loaded\")")))
         (should-not (= 0 (car result)))
         (should (string-match-p "no monastery at .*MONASTERY" (cdr result)))))))
+
+(ert-deftest monk-test-rulebook-emacs-source-current-script ()
+  "The shell that decides whether the built Emacs is current: the stamp
+names HEAD, or HEAD moved but the stamp is younger than the cadence;
+no binary or no stamp is never current; a cadence of 0 rebuilds on
+every move.  In a child Emacs, where the rulebook loads the example
+monastery and the rule with it."
+  (skip-unless (and (executable-find "git") (executable-find "sh") (monk-test--rulebook-directory)))
+  (monk-test-with-tmpdir dir
+    (let* ((example (expand-file-name "../monastery.example/" (monk-test--rulebook-directory)))
+           (checkout (concat dir "emacs"))
+           (prefix (concat dir "prefix"))
+           (stamp (concat prefix "/" "emacs.commit"))
+           (process-environment (append monk-test-git-identity process-environment)))
+      (make-directory checkout) (make-directory (concat prefix "/bin") t)
+      (monk-test-git checkout "init" "-q" "-b" "master")
+      (with-temp-file (concat checkout "/f") (insert "1"))
+      (monk-test-git checkout "add" "f")
+      (monk-test-git checkout "commit" "-q" "-m" "one")
+      (let* ((form (format "(progn
+  (rulebook-load-rule 'emacs-source)
+  (defun current-p (hours)
+    (let ((monastery-emacs-source-rebuild-hours hours))
+      (eql 0 (call-process \"sh\" nil nil nil \"-c\" (rule-emacs-source-current-script %S %S)))))
+  (defun step (name) (princ (format \"%%s %%s %%s\\n\" name (if (current-p 24) \"yes\" \"no\") (if (current-p 0) \"yes\" \"no\"))))
+  (step \"nothing\")
+  (with-temp-file %S (insert \"#!/bin/sh\\n\"))
+  (set-file-modes %S #o755)
+  (step \"binary\")
+  (with-temp-file %S (insert (car (process-lines \"git\" \"-C\" %S \"rev-parse\" \"HEAD\")) \"\\n\"))
+  (step \"stamped\")
+  (with-temp-file %S (insert \"2\"))
+  (call-process \"git\" nil nil nil \"-C\" %S \"commit\" \"-q\" \"-am\" \"two\")
+  (step \"moved\")
+  (set-file-times %S (time-subtract (current-time) (* 2 24 3600)))
+  (step \"old\"))"
+                           checkout prefix
+                           (concat prefix "/bin/emacs") (concat prefix "/bin/emacs")
+                           stamp checkout
+                           (concat checkout "/f") checkout
+                           stamp))
+             (result (monk-test--rulebook-child example form))
+             (lines (split-string (cdr result) "\n" t)))
+        (should (= 0 (car result)))
+        ;; NAME, current with a day's cadence, current with none
+        (should (member "nothing no no" lines))
+        (should (member "binary no no" lines))
+        (should (member "stamped yes yes" lines))
+        (should (member "moved yes no" lines))
+        (should (member "old no no" lines))))))
+
+(ert-deftest monk-test-rulebook-enrolls-a-pushed-destination ()
+  "A sync destination that is an inventory machine matching
+`monastery-sync-enroll-guard' is kept enrolled from this machine: the
+monastery and every project checkout it has are pushes from the local
+checkouts of the same projects, named per destination, and an
+enrollment command runs the bootstrap over ssh unless the agent
+service answers there.  On the destination itself the dev rule makes
+the checkouts received, never pulled.  A destination without the
+guard gets the rsyncs alone, and two destinations in one policy keep
+their names apart."
+  (skip-unless (monk-test--rulebook-directory))
+  (monk-test-with-tmpdir dir
+    (let* ((example (expand-file-name "../monastery.example/" (monk-test--rulebook-directory)))
+           (monastery (concat dir "monastery/")))
+      (copy-directory example monastery nil t t)
+      (with-temp-file (concat monastery "inventory.d/servers.json")
+        (insert "{\"servers\": {\"hosts\": {\"box\": {\"ansible_host\": \"box.example.net\", \"testbed\": true, \"pushed\": true},"
+                " \"plain\": {\"ansible_host\": \"plain.example.net\"}}}}\n"))
+      (with-temp-file (concat monastery "monastery.el")
+        (insert ";; -*- lexical-binding: t; -*-\n"
+                "(setq monastery-rules '((dotfiles :when (not (class pushed))) dev (emacs-source :when (class pushed)) sync))\n"
+                "(setq monastery-leader-class 'leader monastery-ssh-class 'mine)\n"
+                "(setq monastery-emacs-checkout \"~/source/emacs/emacs\" monastery-emacs-source-debs '(\"libsqlite3-dev\" \"libtree-sitter-dev\"))\n"))
+      (with-temp-file (concat monastery "projects.el")
+        (insert ";; -*- lexical-binding: t; -*-\n"
+                "(setq monastery-projects\n"
+                "  '((\"notes\" \"git@github.com:example/notes.git\"\n"
+                "     (development \"~/src/notes\" \"main\" :load-path \"\")\n"
+                "     (testbed \"~/source/notes\" \"main\" :load-path \"\" :push nil))\n"
+                "    (\"monk\" \"git@github.com:tzz/monk.git\"\n"
+                "     (development \"~/src/monk\" \"main\" :load-path \"lisp\")\n"
+                "     (testbed \"~/source/emacs/monk\" \"main\" :load-path \"lisp\"))\n"
+                "    (\"emacs\" \"https://github.com/emacs-mirror/emacs\"\n"
+                "     ((development testbed) \"~/source/emacs/emacs\" \"master\" :push nil))))\n"
+                "(setq monastery-dev-pull-guard '(not (class pushed)))\n"))
+      (with-temp-file (concat monastery "sync.el")
+        (insert ";; -*- lexical-binding: t; -*-\n"
+                "(setq monastery-sync-destinations '((\"work\" . \"box\") (\"other\" . \"plain\"))\n"
+                "      monastery-sync-default '(\"work\" \"other\")\n"
+                "      monastery-sync-transfers '((\"home files\" (\"~/.zshrc\") \"\" :follow-links t))\n"
+                "      monastery-sync-enroll-guard '(class pushed))\n"))
+      (let* ((result (monk-test--rulebook-child
+                      monastery
+                      (concat "(progn " monk-test--rulebook-dump-form
+                              " (dolist (r (monk-compile (monk-test--m \"laptop\" monk-test--mac) (rulebook-policy/sync-to (rulebook-sync-destinations))))"
+                              "   (princ (format \"sync %s %s\\n\" (monk-resource-type r) (oref r name)))"
+                              "   (when (equal (monk-resource-type r) \"git-push\")"
+                              "     (princ (format \"push %s | %s | %s | %s -> %s\\n\" (oref r name) (oref r checkout) (oref r destination) (oref r branch) (oref r remote-branch))))"
+                              "   (when (equal (monk-resource-type r) \"command\")"
+                              "     (princ (format \"command %s unless %S require %S args %s\\n\" (oref r name) (oref r unless-command)"
+                              "                    (mapcar (function monk-ref-name) (monk-resource-refs r 'require))"
+                              "                    (string-replace \"\\n\" \" ; \" (car (last (oref r args))))))))"
+                              " (dolist (r (monk-compile (monk-test--m \"box\" monk-test--deb) #'rulebook-policy/user))"
+                              "   (when (equal (monk-resource-type r) \"checkout\")"
+                              "     (princ (format \"boxcheckout %s received %S pull %S\\n\" (oref r name) (oref r received) (oref r update))))"
+                              "   (when (equal (oref r name) \"emacs source build\")"
+                              "     (princ (format \"build timeout %S require %S unless %s\\n\" (oref r timeout)"
+                              "                    (mapcar (function monk-ref-name) (monk-resource-refs r 'require))"
+                              "                    (string-replace \"\\n\" \" ; \" (car (last (oref r unless-command)))))))))")))
+             (lines (split-string (cdr result) "\n" t)))
+        (should (= 0 (car result)))
+        ;; the rsync, per destination
+        (should (member "sync rsync home files → work" lines))
+        (should (member "sync rsync home files → other" lines))
+        ;; the pushes to the enrolled destination, from the development checkouts
+        (should (member "push monastery → work | /tmp/x | box:.config/monk/monastery | nil -> nil"
+                        (mapcar (lambda (l) (replace-regexp-in-string "| [^|]*monastery |" "| /tmp/x |" l t t)) lines)))
+        (should (member "push notes to box | ~/src/notes | box:source/notes | main -> main" lines))
+        (should (member "push monk to box | ~/src/monk | box:source/emacs/monk | main -> main" lines))
+        (should (member "push emacs to box | ~/source/emacs/emacs | box:source/emacs/emacs | master -> master" lines))
+        ;; nothing pushed to the plain destination
+        (should-not (seq-find (lambda (l) (string-match-p "\\`push .*plain" l)) lines))
+        ;; the enrollment command: after the pushes, unless the service is active, with the bootstrap
+        (let ((command (seq-find (lambda (l) (string-prefix-p "command agent → work" l)) lines)))
+          (should command)
+          (should (string-match-p "systemctl --user is-active --quiet monk-agent" command))
+          (should (string-match-p "require (\"monastery → work\" \"monk to box\")" command))
+          (should (string-match-p "MONASTERY=\"\\$HOME/.config/monk/monastery\"" command))
+          (should (string-match-p "MONK=\"\\$HOME/source/emacs/monk\"" command))
+          (should (string-match-p "-f rulebook-enroll-batch" command)))
+        (should-not (seq-find (lambda (l) (string-prefix-p "command agent → other" l)) lines))
+        ;; the box's own policy: received checkouts, no dotfile links
+        (should (member "boxcheckout ~/source/notes received t pull nil" lines))
+        (should (member "boxcheckout ~/source/emacs/monk received t pull nil" lines))
+        ;; the Emacs build on the pushed box alone, after the deps and the checkout
+        (should (member "box user command emacs build deps" lines))
+        (should (member "box user command emacs source build" lines))
+        (should (member "box user directory /home/u/.local/emacs" lines))
+        (should-not (member "laptop user command emacs source build" lines))
+        (let ((build (seq-find (lambda (l) (string-prefix-p "build timeout" l)) lines)))
+          (should build)
+          (should (string-match-p "\\`build timeout 7200 require (\"/home/u/.local/emacs\" \"~/source/emacs/emacs\" \"emacs build deps\")" build))
+          (should (string-match-p "git -C /home/u/source/emacs/emacs rev-parse HEAD" build))
+          (should (string-match-p "-mmin -1440" build)))
+        (should-not (seq-find (lambda (l) (string-match-p "\\`box user symlink" l)) lines))
+        (should (member "laptop user symlink ~/.gitconfig" lines))))))
 
 (provide 'monk-test)
 ;;; monk-test.el ends here
