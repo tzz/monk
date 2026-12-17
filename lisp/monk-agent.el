@@ -1268,6 +1268,10 @@ ENVIRONMENT is an alist of (NAME . VALUE) the service gets, after HOME."
           "Environment=HOME=" (if user "%h" "/root") "\n"
           (monk-agent--environment-lines environment)
           "KillSignal=SIGTERM\n"
+          ;; A batch Emacs that gets SIGTERM runs `kill-emacs-hook' and
+          ;; exits with the signal number, not by the signal, so systemd
+          ;; would record every stop as failed.
+          "SuccessExitStatus=15\n"
           "TimeoutStopSec=30\n"
           "\n[Install]\n"
           "WantedBy=" (if user "default.target" "multi-user.target") "\n"))
