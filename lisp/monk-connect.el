@@ -48,6 +48,9 @@
 (require 'monk-agent)
 (require 'monk-ui)
 
+(declare-function monk-history-runs "monk-history" (&rest filters))
+(declare-function monk-history-run "monk-history" (id))
+
 (defgroup monk-connect nil
   "A session connected to a running agent."
   :group 'monk)
@@ -341,29 +344,24 @@ within 3 s."
     (error nil)))
 
 (defun monk-connect--poke (prefix)
-  "Send SIGUSR1 to the agent behind PREFIX (nil: this host), so it reloads.
-Return non-nil when a signal was sent."
-  (if (null prefix)
-      (let ((info (monk-agent-read-pid-file)))
-        (when info
-          (signal-process (alist-get 'pid info) 'sigusr1)
-          t))
-    (let* ((default-directory prefix)
-           (pid (monk-connect--remote-pid prefix)))
-      (and pid (eq 0 (process-file "kill" nil nil nil "-USR1" (number-to-string pid)))))))
-
-(defun monk-connect--remote-pid (prefix)
-  "Return the pid of the live agent behind PREFIX, or nil."
-  (let ((default-directory prefix) found)
-    (dolist (candidate monk-connect-remote-pid-files)
-      (let ((file (expand-file-name candidate prefix)))
-        (when (and (not found) (file-readable-p file))
-          (let* ((info (with-temp-buffer (insert-file-contents file)
-                                         (monk-event-parse (string-trim (buffer-string)))))
-                 (pid (alist-get 'pid info)))
-            (when (and pid (eq 0 (process-file "kill" nil nil nil "-0" (number-to-string pid))))
-              (setq found pid))))))
-    found))
+  "Ask the agent behind PREFIX (nil: this host) to reload and converge now.
+A `converge' request on its socket: here through `monk-agent-request',
+elsewhere one line through the pipe command over TRAMP.  Return
+non-nil when the agent took it."
+  (let ((request `((op . "converge") (client . ,(monk-connect--client-name)))))
+    (condition-case nil
+        (if (null prefix)
+            (let ((info (monk-agent-read-pid-file)))
+              (and info
+                   (eq t (alist-get 'ok (monk-agent-request (alist-get 'socket info) request)))))
+          (let* ((socket (monk-connect-remote-socket prefix))
+                 (default-directory prefix)
+                 (command (monk-connect-pipe-command prefix socket)))
+            (eq 0 (process-file "sh" nil nil nil "-c"
+                                (format "printf '%%s\\n' %s | %s"
+                                        (shell-quote-argument (string-trim (monk-event-line request)))
+                                        (mapconcat #'shell-quote-argument command " "))))))
+      (error nil))))
 
 ;;;###autoload
 (defun monk-reconnect (&optional prefix)

@@ -9559,11 +9559,12 @@ every agent this session used."
       (cl-letf (((symbol-function 'monk-agent-machine) (lambda () (monk-test-machine)))
                 ((symbol-function 'monk-agent--sudo-state) (lambda () "cached"))
                 ((symbol-function 'monk-connect--show-last-run) #'ignore)
-                ;; the agent reports its own build; the poke "reloads" it
+                ;; the agent reports its own build; the poke, a converge
+                ;; request through the served socket, "reloads" it
                 ((symbol-function 'monk-agent-status-alist)
                  (lambda () `((host . "h") (owner . "o") (version . "v") (build . ,agent-build) (sudo . "cached"))))
-                ((symbol-function 'signal-process)
-                 (lambda (_pid _sig) (cl-incf poked) (setq agent-build monk-build) 0)))
+                ((symbol-function 'monk-agent--converge-now)
+                 (lambda (_asker) (cl-incf poked) (setq agent-build monk-build))))
         (unwind-protect
             (progn
               (should (monk-agent-serve-local))
@@ -9863,8 +9864,8 @@ read from the pid file over TRAMP and reached through nc or socat."
               (should-not (monk-agent--reload-if-stale))))
         (monk-agent-stop-local)))))
 
-(ert-deftest monk-test-agent-source-watch-and-sigusr1 ()
-  "An edit under a source directory reloads and converges after the debounce; so does SIGUSR1."
+(ert-deftest monk-test-agent-source-watch-and-poke ()
+  "An edit under a source directory reloads and converges after the debounce; so does a poke."
   (require 'monk-agent)
   (monk-test-with-tmpdir dir
     (let* ((converges nil)
@@ -9908,8 +9909,8 @@ read from the pid file over TRAMP and reached through nc or socat."
                 (should (equal (concat dir "lisp/c.") (process-get proc 'monk-partial)))
                 (cancel-timer monk-agent--source-timer) (setq monk-agent--source-timer nil))
             (delete-process proc)))
-        ;; SIGUSR1 handler
-        (monk-agent--on-sigusr1)
+        ;; a poke
+        (monk-agent--converge-now "test")
         (should (equal '(t t) converges))
         ;; a request during a converge runs once after it, not nested
         (setq converges nil)
@@ -9922,27 +9923,47 @@ read from the pid file over TRAMP and reached through nc or socat."
           (monk-agent--full-converge #'ignore t)
           (should (= 2 (length converges))))))))
 
-(ert-deftest monk-test-agent-poke-finds-process ()
-  "`monk-agent-poke' signals the pid file's agent, else a Monk agent process, else errors."
+(ert-deftest monk-test-agent-poke-over-the-socket ()
+  "`monk-agent-poke' sends `converge' to the pid file's socket; the agent
+answers, closes the one-shot connection, and runs the timed path.
+A batch agent waits in `accept-process-output', where a signal is
+never seen, so the socket is the only way in.  No pid file: an error."
   (require 'monk-agent)
-  (let ((sent nil))
-    (cl-letf (((symbol-function 'signal-process) (lambda (pid sig) (push (cons pid sig) sent) 0))
-              ((symbol-function 'monk-agent-read-pid-file) (lambda () '((pid . 4242)))))
-      (should (= 4242 (monk-agent-poke)))
-      (should (equal '((4242 . sigusr1)) sent)))
-    (setq sent nil)
-    (cl-letf (((symbol-function 'signal-process) (lambda (pid sig) (push (cons pid sig) sent) 0))
-              ((symbol-function 'monk-agent-read-pid-file) (lambda () nil))
-              ((symbol-function 'list-system-processes) (lambda () '(7 8 9)))
-              ((symbol-function 'process-attributes)
-               (lambda (p) (pcase p
-                             (8 '((args . "emacs --batch -l monk-tzz-sync -f monk-tzz-agent")))
-                             (_ '((args . "bash")))))))
-      (should (= 8 (monk-agent-poke)))
-      (should (equal '((8 . sigusr1)) sent)))
-    (cl-letf (((symbol-function 'monk-agent-read-pid-file) (lambda () nil))
-              ((symbol-function 'list-system-processes) (lambda () nil)))
-      (should-error (monk-agent-poke) :type 'user-error))))
+  (skip-unless (featurep 'make-network-process))
+  (monk-test-with-tmpdir dir
+    (let* ((socket (concat dir "agent.sock"))
+           (converges nil)
+           (monk-agent--policy #'ignore)
+           (monk-agent--subscribers nil)
+           (monk-agent--converging nil) (monk-agent--converge-again nil)
+           (monk-log-level nil)
+           (server (make-network-process :name "monk-test-agent" :server t :family 'local :service socket
+                                         :noquery t :coding 'utf-8-unix
+                                         :filter #'monk-agent--connection-filter)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'monk-agent--full-converge-1)
+                     (lambda (_policy timed) (push (cons timed monk-agent--run-origin) converges)))
+                    ((symbol-function 'monk-cli-print-line) #'ignore)
+                    ((symbol-function 'monk-agent-read-pid-file)
+                     (lambda () `((pid . ,(emacs-pid)) (socket . ,socket) (host . "here")))))
+            (let ((reply (monk-agent-poke)))
+              (should (eq t (alist-get 'ok reply)))
+              (should (equal "converge" (alist-get 'op reply))))
+            (should (equal (list (cons t (format "poke from %s@%s" (user-login-name) (system-name)))) converges))
+            ;; a bare request from a script: answered, then the agent hangs up
+            (let ((client (make-network-process :name "monk-test-nc" :family 'local :service socket
+                                                :noquery t :coding 'utf-8-unix
+                                                :filter (lambda (_p _c) nil))))
+              (process-send-string client (monk-event-line '((op . "converge") (client . "shell"))))
+              (let ((deadline (+ (float-time) 3)))
+                (while (and (process-live-p client) (< (float-time) deadline))
+                  (accept-process-output nil 0.05)))
+              (should-not (process-live-p client))
+              (should (equal "poke from shell" (cdr (car converges))))
+              (should (= 2 (length converges)))))
+        (delete-process server))
+      (cl-letf (((symbol-function 'monk-agent-read-pid-file) (lambda () nil)))
+        (should-error (monk-agent-poke) :type 'user-error)))))
 
 (ert-deftest monk-test-cli-keys-dispatch-and-terminal-guard ()
   "Keys from the terminal reader dispatch through the bindings: a bound key

@@ -281,7 +281,7 @@ The summary line is printed in any case."
 
 (defvar monk-agent--run-origin nil
   "Why the run in progress runs: a short string for the summary line.
-`timed', `start', `drift', `source edit', `SIGUSR1', or `plan for
+`timed', `start', `drift', `source edit', `poke from X', or `plan for
 pid N' / `apply for pid N' when a connected session asked.  Bound
 around each run by its starter; nil means the run came from the watch.")
 
@@ -377,10 +377,13 @@ Says whether a reload failed, or whether the edit is simply pending."
 ;; Two ways to make the agent pick up a change before the hourly
 ;; converge.  (a) A source watch: filenotify on the Monk lisp directory
 ;; and on the policy file's directory; an edit there, debounced,
-;; runs the same reload-and-converge as the timer.  (b) SIGUSR1: the
-;; same, on demand, from a shell (`kill -USR1 PID') or from a session
-;; (`monk-agent-poke').  Both are the timed path, so the run line says
-;; what was reloaded.
+;; runs the same reload-and-converge as the timer.  (b) A `converge'
+;; request on the agent's local socket, on demand: `monk-agent-poke'
+;; from a session, or one JSON line from a shell (see its docstring).
+;; Both are the timed path, so the run line says what was reloaded.  Not a
+;; signal: a batch Emacs delivers `special-event-map' events from its
+;; command loop, and the agent has none, it waits in
+;; `accept-process-output'; a SIGUSR1 sat in the queue for ever.
 
 (defcustom monk-agent-source-watch t
   "When non-nil, the agent watches its own source and reloads on edits.
@@ -526,11 +529,11 @@ in use, nil when nothing could be watched."
     (cancel-timer monk-agent--source-timer)
     (setq monk-agent--source-timer nil)))
 
-(defun monk-agent--on-sigusr1 ()
-  "SIGUSR1: reload what changed and converge now, as the timer would."
-  (interactive)
-  (monk-cli-print-line (format "%s SIGUSR1: converging now" (monk-cli--color "1" "monk-agent")))
-  (let ((monk-agent--run-origin "SIGUSR1"))
+(defun monk-agent--converge-now (asker)
+  "ASKER wants a converge: reload what changed and run now, as the timer would.
+ASKER names who, for the line and the run's origin."
+  (monk-cli-print-line (format "%s converge asked by %s" (monk-cli--color "1" "monk-agent") asker))
+  (let ((monk-agent--run-origin (format "poke from %s" asker)))
     (monk-agent--full-converge monk-agent--policy t)))
 
 ;;;; Keys on the terminal
@@ -629,7 +632,7 @@ served the queue and found the list empty, says so and stops."
 
 (defun monk-agent--key-converge ()
   "The g key: reload what changed and converge now.
-During a run the request is queued, as a SIGUSR1 would be."
+During a run the request is queued, as a poke would be."
   (monk-cli-print-line
    (format "%s `g': %s" (monk-cli--color "1" "monk-agent")
            (if (monk-agent--run-in-progress-p) "converge queued after this run" "converging now")))
@@ -681,24 +684,49 @@ Return the reader process or nil."
        monk-cli--tty
        (monk-cli-keys-start (monk-agent-key-bindings) (monk-agent-keys-note) monk-agent-keys-label)))
 
+(defcustom monk-agent-request-timeout 3
+  "Seconds `monk-agent-request' waits for the agent's answer."
+  :type 'number)
+
+(defun monk-agent-request (socket request)
+  "Send REQUEST, an alist, to the agent at SOCKET and return its reply alist.
+One connection for one request: the agent prints nothing for a
+client that never subscribes.  Nil when nothing came back within
+`monk-agent-request-timeout'; signals `file-error' when SOCKET does
+not answer at all."
+  (let ((proc (make-network-process :name "monk-agent-request" :family 'local :service socket
+                                    :noquery t :coding 'utf-8-unix))
+        (reply nil))
+    (unwind-protect
+        (progn
+          (set-process-sentinel proc #'ignore)
+          (set-process-filter proc (lambda (_p chunk)
+                                     (unless reply
+                                       (setq reply (monk-event-parse (car (split-string chunk "\n" t)))))))
+          (process-send-string proc (monk-event-line request))
+          (let ((deadline (+ (float-time) monk-agent-request-timeout)))
+            (while (and (null reply) (< (float-time) deadline) (process-live-p proc))
+              (accept-process-output proc 0.1)))
+          reply)
+      (ignore-errors (delete-process proc)))))
+
 ;;;###autoload
-(defun monk-agent-poke (&optional pid)
+(defun monk-agent-poke ()
   "Make the agent of this user converge now, with a reload first.
-PID defaults to the one in the pid file; without a pid file, the
-Emacs processes running `monk-agent-main' on this host are tried.
-Works before the agent serves its socket, which is the point."
+A `converge' request on the socket the pid file names.  From a shell
+the same is one line to that socket, with nc or python:
+  printf \\='{\"op\":\"converge\",\"client\":\"shell\"}\\n\\=' | nc -U -q 1 SOCKET
+Return the agent's reply alist."
   (interactive)
-  (let ((pid (or pid
-                 (alist-get 'pid (monk-agent-read-pid-file))
-                 (car (delq nil (mapcar (lambda (p)
-                                          (and (string-match-p "monk-agent-main\\|monk-tzz-agent\\|monk-tzz-sync-agent"
-                                                               (or (alist-get 'args (process-attributes p)) ""))
-                                               p))
-                                        (list-system-processes))))
-                 (user-error "No Monk agent process found for %s on this host" (user-login-name)))))
-    (signal-process pid 'sigusr1)
-    (message "Sent SIGUSR1 to the agent (pid %d); it reloads and converges now" pid)
-    pid))
+  (let* ((info (or (monk-agent-read-pid-file)
+                   (user-error "No Monk agent is running for %s on this host (no pid file under %s)"
+                               (user-login-name) (abbreviate-file-name (monk-home-directory)))))
+         (socket (alist-get 'socket info))
+         (reply (monk-agent-request socket `((op . "converge") (client . ,(format "%s@%s" (user-login-name) (system-name)))))))
+    (unless (eq t (alist-get 'ok reply))
+      (user-error "The agent at %s did not take the converge request: %S" (abbreviate-file-name socket) reply))
+    (message "Agent %s (pid %s) reloads and converges now" (alist-get 'host info) (alist-get 'pid info))
+    reply))
 
 (defvar monk-agent--policy-file-mtimes nil
   "Alist of (FILE . MTIME) for every policy-side file, as last loaded.
@@ -1189,7 +1217,6 @@ is already recorded."
         (monk-cli-print-line (format "splay: first converge in %ds" delay))
         (sleep-for delay)))
     (setq monk-agent--policy policy)
-    (define-key special-event-map [sigusr1] #'monk-agent--on-sigusr1)
     (monk-agent-serve-local)
     (monk-agent--full-converge policy)
     (monk-watch-start m policy)
@@ -1224,7 +1251,6 @@ is already recorded."
             monk-agent--etcd-timer nil)
       (monk-watch-stop)
       (monk-agent-source-watch-stop)
-      (define-key special-event-map [sigusr1] #'ignore)
       (monk-agent-stop-local)
       (monk-cli-idle-stop)
       (monk-cli-keys-stop)
@@ -1679,6 +1705,14 @@ machine is of interest to a session."
            (monk-agent--refresh-probation)
            (monk-agent--respond '((op . "accept") (ok . t)))
            (monk-agent--full-converge monk-agent--policy))))
+      ("converge"
+       ;; the answer first: the converge holds this loop until it ends,
+       ;; and a run in progress takes it as a request for one more.  A
+       ;; one-shot asker (nc in a script) waits for the close.
+       (monk-agent--respond '((op . "converge") (ok . t)))
+       (when (and monk-agent--respond-to (not (memq monk-agent--respond-to monk-agent--subscribers)))
+         (delete-process monk-agent--respond-to))
+       (monk-agent--converge-now (or (alist-get 'client request) "a client")))
       ("watch-log"
        (let ((lines (and (get-buffer monk-watch-log-buffer-name)
                          (with-current-buffer monk-watch-log-buffer-name
@@ -1729,7 +1763,7 @@ machine is of interest to a session."
          (monk-run-report run)
          (unless subscribed
            (monk-agent--respond (monk-event-run 'run-end run)))
-         ;; a source edit or SIGUSR1 that fired during this run
+         ;; a source edit or a poke that fired during this run
          (when monk-agent--converge-again
            (setq monk-agent--converge-again nil)
            (monk-agent--full-converge monk-agent--policy t))
