@@ -5263,6 +5263,7 @@ this suite reports inotify and delivers nothing."
     (let ((svc (monk-agent-service-unit)))
       (should (string-match-p "^ExecStart=/usr/bin/emacs --batch --no-site-file -L /opt/monk/lisp -l /etc/monk/policy.el -f monk-agent-main$" svc))
       (should (string-match-p "^Restart=on-failure$" svc))
+      (should (string-match-p "^SuccessExitStatus=15$" svc))
       (should (string-match-p "^StateDirectory=monk$" svc))
       (should (string-match-p "^WantedBy=multi-user.target$" svc)))
     (let ((usvc (monk-agent-service-unit t)))
