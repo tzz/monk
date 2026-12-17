@@ -557,10 +557,8 @@ pushes runs it over ssh once, when no agent answers here."
   (require 'monk-agent)
   ;; the inventory's machine for this host, not a bare local one: the
   ;; state directory and the classes come from the inventory
-  (let* ((monk-agent-emacs (expand-file-name invocation-name invocation-directory))
-         (monk-agent-load-path (file-name-directory (locate-library "monk")))
-         (monk-agent-full-interval 3600)
-         (run (monk-converge (rulebook-self) #'rulebook-policy/local-agent)))
+  (let* ((monk-agent-full-interval 3600)
+         (run (monk-converge (rulebook-self) #'rulebook-local-agent-resources)))
     (monk-run-report run)
     (unless (monk-run-ok-p run)
       (kill-emacs 1))))
@@ -574,21 +572,34 @@ Where the monastery is, and the state directory when
                         (directory-file-name (rulebook-monastery-directory))))
             (and state (list (cons monk-home-environment-variable state))))))
 
-(defun rulebook-policy/local-agent (m)
+(defun rulebook-policy/local-agent (m &rest keys)
   "Policy that installs the agent running `rulebook-local-agent' on M.
 A launchd user agent on macOS, systemd user units elsewhere; both get
 the monastery, and the state directory when M has one, in their
-environment."
+environment.  KEYS are common keys for the resources, such as :order."
   (require 'monk-agent)
   (let ((monk-agent-policy-file (concat rulebook-directory "rulebook.el")))
     (if (monk-class-p m 'darwin)
         ;; the library, not `load-file-name': this runs from a plan, not a load
-        (monk-agent-launchd-units :policy-file monk-agent-policy-file
-                                  :function "rulebook-local-agent"
-                                  :environment (rulebook-agent-environment m))
-      (monk-agent-units :user t
-                        :function "rulebook-local-agent"
-                        :environment (rulebook-agent-environment m)))))
+        (apply #'monk-agent-launchd-units :policy-file monk-agent-policy-file
+               :function "rulebook-local-agent"
+               :environment (rulebook-agent-environment m)
+               keys)
+      (apply #'monk-agent-units :user t
+             :function "rulebook-local-agent"
+             :environment (rulebook-agent-environment m)
+             keys))))
+
+(defun rulebook-local-agent-resources (m &rest keys)
+  "Add the resources of `rulebook-policy/local-agent' for M under this Emacs.
+The units name the Emacs that runs this and the Monk it loaded.  The
+bootstrap of an enrolled machine installs them so, and the agent they
+then start, the same Emacs on the same Monk, computes the same text
+from inside: the unit is rewritten only when it changed.  KEYS as
+for `rulebook-policy/local-agent'."
+  (let ((monk-agent-emacs (expand-file-name invocation-name invocation-directory))
+        (monk-agent-load-path (file-name-directory (locate-library "monk"))))
+    (apply #'rulebook-policy/local-agent m keys)))
 
 ;;;###autoload
 (defun rulebook-install-local-agent ()
