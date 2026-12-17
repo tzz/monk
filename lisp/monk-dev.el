@@ -80,9 +80,12 @@
   :group 'monk
   :prefix "monk-dev-")
 
-(defcustom monk-dev-load-path-file "~/.local/share/monk/load-path.el"
+(defcustom monk-dev-load-path-file
+  (abbreviate-file-name (expand-file-name "load-path.el" (monk-home-directory)))
   "Where `monk-dev-load-path-file' writes the directories Emacs loads.
-The init file loads it when it exists; see `monk-dev-load-path-content'."
+Under `monk-home-directory', so $MONK_HOME moves it with the rest of
+the state; `~/.local/share/monk/load-path.el' without one.  The init
+file loads it when it exists; see `monk-dev-load-path-content'."
   :type 'string)
 
 (defconst monk-dev-remote "origin"
