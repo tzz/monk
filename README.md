@@ -261,7 +261,7 @@ System resources in `monk-system.el`:
 | `(monk-checkout PATH REPO &key branch project worktree-of after pull push load-path)` | A `monk-git` that is somebody's working copy (`monk-dev.el`): a dirty tree or a foreign branch is skipped and named, local commits are rebased, a conflict aborts; `:after` commands run when HEAD moved; see Development and testbed checkouts. |
 | `(monk-user-group USER GROUP)` | Supplementary group membership. |
 | `(monk-sysctl NAME VALUE)` | Live value and a line in `/etc/sysctl.d/90-monk.conf`. |
-| `(monk-systemd-unit NAME &key content enabled started user-unit)` | Unit file, enablement, and active state. Supports actions `restart`, `reload`, `stop`, `start`, `daemon-reload`. |
+| `(monk-systemd-unit NAME &key content enabled started user-unit)` | Unit file, enablement, and active state. A unit file newer than what the manager loaded (`NeedDaemonReload=yes`, for example written by another machine that shares the home) gets a daemon-reload and, when started, a restart. Supports actions `restart`, `reload`, `stop`, `start`, `daemon-reload`. |
 | `(monk-command NAME PROGRAM &key args creates unless)` | Run a command unless a path exists or a probe command succeeds. Supports action `run`. |
 
 Each resource type declares the paths it owns through `monk-resource-paths`, for the watcher. A resource whose content is a tree, such as an rsync source, owns its subtree (`monk-resource-owns-subtree-p`). A `monk-directory` does not: it manages the directory's mode and owner, which a file written inside cannot change, so a scratch file under `~/.ssh` is not drift for it. A git checkout owns only its `.git`, so edits inside the tree do not count as drift.
