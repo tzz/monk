@@ -169,15 +169,25 @@ treating them as disabled would repair forever.")
                :documentation "When non-nil, keep the submodules checked out at the recorded commits."))
   "A git checkout at NAME from REPO.")
 
+(defun monk-git-call (infile buffer command &rest args)
+  "Run git COMMAND with ARGS in `default-directory'; return the exit status.
+INFILE and BUFFER as `process-file' takes them.  What `vc-git--call'
+does, with `vc-git-program' and VC's coding settings, through
+`process-file' so remote and sudo hops work.  Not that function
+itself: it is internal to VC and its argument list changed between
+Emacs 30 and 31, and a resource must run on both."
+  (let ((inhibit-null-byte-detection t)
+        (coding-system-for-read (or coding-system-for-read vc-git-log-output-coding-system))
+        (coding-system-for-write (or coding-system-for-write vc-git-commits-coding-system)))
+    (apply #'process-file vc-git-program infile buffer nil "--no-pager" command args)))
+
 (defun monk--git-in (directory &rest args)
-  "Run git with ARGS in DIRECTORY through VC and return trimmed output.
-DIRECTORY can be a TRAMP path; `vc-git--call' runs through
-`process-file', so remote and sudo hops work, and `vc-git-program'
-and the VC coding settings apply.  Signal `monk-exec-error' on a
-non-zero exit."
+  "Run git with ARGS in DIRECTORY and return trimmed output.
+DIRECTORY can be a TRAMP path; see `monk-git-call'.  Signal
+`monk-exec-error' on a non-zero exit."
   (let ((default-directory (file-name-as-directory directory)))
     (with-temp-buffer
-      (let ((code (apply #'vc-git--call nil '(t t) (car args) (cdr args))))
+      (let ((code (apply #'monk-git-call nil '(t t) (car args) (cdr args))))
         (unless (eql 0 code)
           (signal 'monk-exec-error
                   (list default-directory (cons vc-git-program args) code
