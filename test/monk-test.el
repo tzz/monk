@@ -7524,8 +7524,42 @@ on it the update runs as before."
               ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
               ((symbol-function 'monk-network-up-p) (lambda () t))
               ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
+      ;; no repository known (brew printed nothing): the update runs
       (should (equal "brew update" (monk-resource-class-init (monk-brew-resource :name "b" :packages '("jq")) m)))
-      (should (equal '(("brew" "update" "--quiet")) calls)))))
+      (should (equal '(("brew" "update" "--quiet") ("brew" "--repository")) calls)))))
+
+(ert-deftest monk-test-brew-update-throttled-by-fetch-head ()
+  "A `brew update' younger than `monk-brew-update-interval' is not repeated:
+the age comes from FETCH_HEAD of the Homebrew repository.  An old one
+runs again, and an interval of zero never asks."
+  (monk-test-with-tmpdir dir
+    (let ((m (monk-test-machine)) (monk-log-level nil) (calls nil)
+          (fetch-head (concat dir ".git/FETCH_HEAD")))
+      (make-directory (concat dir ".git") t)
+      (with-temp-file fetch-head (insert "x"))
+      (cl-letf (((symbol-function 'monk-exec)
+                 (lambda (_m program &rest args)
+                   (let ((words (seq-take-while #'stringp args)))
+                     (push (cons program words) calls)
+                     (monk-exec-create :exit-code 0
+                                       :output (if (equal words '("--repository")) (directory-file-name dir) "")))))
+                ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
+                ((symbol-function 'monk-network-up-p) (lambda () t))
+                ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
+        (let ((monk-brew-update-interval 86400))
+          (should (string-match-p "\\`brew update skipped, last one 00h 00m 0[0-9]s ago\\'"
+                                  (monk-resource-class-init (monk-brew-resource :name "b" :packages '("jq")) m)))
+          (should (equal '(("brew" "--repository")) calls))
+          ;; two days old: due
+          (set-file-times fetch-head (time-subtract nil (* 2 86400)))
+          (setq calls nil)
+          (should (equal "brew update" (monk-resource-class-init (monk-brew-resource :name "b" :packages '("jq")) m)))
+          (should (equal '(("brew" "update" "--quiet") ("brew" "--repository")) calls)))
+        ;; zero: every run, and the age is not even asked
+        (let ((monk-brew-update-interval 0))
+          (setq calls nil)
+          (should (equal "brew update" (monk-resource-class-init (monk-brew-resource :name "b" :packages '("jq")) m)))
+          (should (equal '(("brew" "update" "--quiet")) calls)))))))
 
 (ert-deftest monk-test-offline-batch-and-aggregate-paths ()
   "Offline applies to a git checkout in a parallel batch and to an aggregated
@@ -9946,14 +9980,19 @@ read from the pid file over TRAMP and reached through nc or socat."
         ;; end, which the watch hook serves; before it was lost until
         ;; the next timed converge
         (setq converges nil)
-        (let ((monk--current-run 'drift-run))
+        (let ((monk--current-run 'drift-run)
+              (monk-agent--run-origin "poke from test"))
           (monk-agent--full-converge #'ignore t)
           (should-not converges)
-          (should monk-agent--converge-again))
+          (should (equal "poke from test" monk-agent--converge-again)))
         (monk-agent--watch-run-done 'drift nil)
         (should-not converges)
-        (monk-agent--watch-run-done 'run nil)
-        (should (equal '(t) converges))
+        ;; served with the asker's origin, not the ending run's
+        (let ((monk-agent--run-origin "key g") (origins nil))
+          (cl-letf (((symbol-function 'monk-agent--full-converge-1)
+                     (lambda (_policy timed) (push (cons timed monk-agent--run-origin) origins))))
+            (monk-agent--watch-run-done 'run nil))
+          (should (equal '((t . "poke from test")) origins)))
         (should-not monk-agent--converge-again)))))
 
 (ert-deftest monk-test-agent-poke-over-the-socket ()

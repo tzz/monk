@@ -313,21 +313,49 @@ it is off the network as far as brew is concerned.")
 (cl-defmethod monk-resource-network-hosts ((_r monk-brew-resource))
   (delete-dups (append (cl-call-next-method) monk-brew-network-hosts)))
 
+(defcustom monk-brew-update-interval 86400
+  "Seconds after one `brew update' before the next run does another.
+Homebrew's own auto-update waits a day (HOMEBREW_AUTO_UPDATE_SECS).
+An agent that converges every hour would otherwise fetch the taps
+from GitHub every run, 20 to 40 s on a good day and minutes when
+GitHub limps, and that time shows in no resource.  Zero updates on
+every run, as before."
+  :type 'natnum :group 'monk)
+
+(defun monk--brew-update-age (m)
+  "Return the seconds since the last `brew update' on M, or nil when unknown.
+Read from FETCH_HEAD of the Homebrew repository, which every update
+writes, as Homebrew's own auto-update reads it.  `brew --repository'
+is the shell front end alone, no Ruby, so the question costs little."
+  (condition-case nil
+      (let* ((repository (monk-exec-string m monk-brew-program "--repository"))
+             (fetched (and (not (string-empty-p repository))
+                           (file-attribute-modification-time
+                            (file-attributes (monk-machine-path m (concat repository "/.git/FETCH_HEAD")))))))
+        (and fetched (float-time (time-subtract nil fetched))))
+    (error nil)))
+
 (cl-defmethod monk-resource-class-init ((r monk-brew-resource) (m monk-machine))
   "Update Homebrew on M once per run, so no install call does it noisily.
+Not when the last update is younger than `monk-brew-update-interval'.
 A failed update is logged with brew's own error lines, and installs
 go on against the taps as they are.  Off the network (a brew host does
 not resolve) the update is not tried and one quiet line says so."
-  (let ((offline (monk-resource-offline-host r m)))
-    (if offline
-        (progn (monk-log 'info "%s: brew update skipped, %s" (oref m name) (monk-offline-comment offline))
-               nil)
+  (let* ((offline (monk-resource-offline-host r m))
+         (age (and (not offline) (> monk-brew-update-interval 0) (monk--brew-update-age m))))
+    (cond
+     (offline
+      (monk-log 'info "%s: brew update skipped, %s" (oref m name) (monk-offline-comment offline))
+      nil)
+     ((and age (< age monk-brew-update-interval))
+      (format "brew update skipped, last one %s ago" (monk-format-duration age)))
+     (t
       (let ((exec (monk-exec m monk-brew-program "update" "--quiet")))
         (if (monk-exec-ok-p exec)
             "brew update"
           (monk-log 'warn "%s: brew update failed (%s); installs go on with stale taps"
                     (oref m name) (monk--brew-failure-summary exec))
-          nil)))))
+          nil))))))
 
 (cl-defmethod monk-package-program ((_r monk-brew-resource))
   monk-brew-program)

@@ -1037,7 +1037,8 @@ logged; the converge then runs with the policy already on disk."
 A signal or edit meanwhile is queued, not nested.")
 
 (defvar monk-agent--converge-again nil
-  "Non-nil when a converge was asked for during one; it runs after.")
+  "Non-nil when a converge was asked for during one; it runs after.
+The asker's origin string when it had one, else t.")
 
 (defvar monk-agent--respond-to)
 (defvar monk-agent--machine)
@@ -1069,7 +1070,7 @@ runs is remembered and served right after."
   (if (monk-agent--run-in-progress-p)
       ;; also when a socket plan or run is on: `monk--current-run' is
       ;; set for the whole of any run, and timers fire inside monk-exec
-      (setq monk-agent--converge-again t)
+      (setq monk-agent--converge-again (or monk-agent--run-origin t))
     (let ((monk-agent--converging t))
       (monk-agent--full-converge-1 policy timed))
     (monk-agent--serve-after-run)))
@@ -1082,8 +1083,11 @@ converge, after a socket plan or run, and after a drift run of the
 watch: a poke that lands during a drift run was lost until the hour
 before the watch called this too."
   (when monk-agent--converge-again
-    (setq monk-agent--converge-again nil)
-    (monk-agent--full-converge monk-agent--policy t))
+    ;; the asker's own origin, not the one of the run that just ended,
+    ;; which may still be bound around this call
+    (let ((monk-agent--run-origin (and (stringp monk-agent--converge-again) monk-agent--converge-again)))
+      (setq monk-agent--converge-again nil)
+      (monk-agent--full-converge monk-agent--policy t)))
   (monk-agent--serve-queued-requests))
 
 (defun monk-agent--watch-run-done (kind _data)
