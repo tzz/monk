@@ -578,7 +578,11 @@ A launchd user agent on macOS, systemd user units elsewhere; both get
 the monastery, and the state directory when M has one, in their
 environment.  KEYS are common keys for the resources, such as :order."
   (require 'monk-agent)
-  (let ((monk-agent-policy-file (concat rulebook-directory "rulebook.el")))
+  ;; the real path: the agent reloads this file by its real path, which
+  ;; then becomes `rulebook-directory', and a unit named through a
+  ;; symlink or a mount alias would differ from the one it computes
+  ;; after that reload, and be rewritten once per start
+  (let ((monk-agent-policy-file (file-truename (concat rulebook-directory "rulebook.el"))))
     (if (monk-class-p m 'darwin)
         ;; the library, not `load-file-name': this runs from a plan, not a load
         (apply #'monk-agent-launchd-units :policy-file monk-agent-policy-file
@@ -598,7 +602,7 @@ then start, the same Emacs on the same Monk, computes the same text
 from inside: the unit is rewritten only when it changed.  KEYS as
 for `rulebook-policy/local-agent'."
   (let ((monk-agent-emacs (expand-file-name invocation-name invocation-directory))
-        (monk-agent-load-path (file-name-directory (locate-library "monk"))))
+        (monk-agent-load-path (file-truename (file-name-directory (locate-library "monk")))))
     (apply #'rulebook-policy/local-agent m keys)))
 
 ;;;###autoload

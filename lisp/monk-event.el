@@ -226,8 +226,15 @@ A plain string, from an older event, becomes one rendered entry."
     (run . ,(monk-run-id run))
     (hosts . ,(vconcat (mapcar (lambda (m) (oref m name)) (monk-run-machines run))))
     (dry_run . ,(if (monk-run-dry-run run) t :false))
+    ;; the events are written when the run ends, so `ts' above is the
+    ;; end for both; the start and the origin are in the run itself
+    (started . ,(format-time-string "%FT%T.%3NZ" (monk-run-start-time run) t))
+    ,@(let ((origin (or (monk-run-origin run) (and (monk-run-reasons run) "drift"))))
+        (and origin `((origin . ,origin))))
     ,@(when (eq kind 'run-end)
-        `((passes . ,(monk-run-passes run))
+        `((seconds . ,(float-time (time-subtract (or (monk-run-end-time run) (current-time))
+                                                  (monk-run-start-time run))))
+          (passes . ,(monk-run-passes run))
           (ok . ,(if (monk-run-ok-p run) t :false))
           (exit_code . ,(monk-run-exit-code run))
           (unreachable . ,(vconcat (mapcar #'car (monk-run-unreachable run))))

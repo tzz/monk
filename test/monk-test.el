@@ -6493,6 +6493,26 @@ mark while a host with domain nil is never marked."
                                              :passes 1)
                          "f"))))))
 
+(ert-deftest monk-test-guard-that-signals-fails-the-resource-alone ()
+  "A :only-if that signals fails its resource, with the error as the
+comment, and the run goes on to the next resource.  A :only-if that
+is not a function is refused at compile, before anything runs."
+  (monk-test-with-tmpdir dir
+    (let* ((monk-log-level nil)
+           (m (monk-test-machine))
+           (run (monk-converge m (lambda (_m)
+                                   (monk-directory (concat dir "a") :only-if (lambda (_m) (error "boom")))
+                                   (monk-directory (concat dir "b"))))))
+      (should (eq 'failed (monk-test-status run (concat dir "a"))))
+      (should (string-match-p "guard: boom" (monk-result-comment (monk-test-result run (concat dir "a")))))
+      (should-not (file-directory-p (concat dir "a")))
+      (should (eq 'repaired (monk-test-status run (concat dir "b"))))
+      (should (file-directory-p (concat dir "b"))))
+    (let ((err (should-error (monk-compile (monk-test-machine)
+                                           (lambda (_m) (monk-directory (concat dir "c") :only-if '("sh" "-c" "true"))))
+                             :type 'monk-policy-error)))
+      (should (string-match-p ":only-if must be a function of the machine" (cadr err))))))
+
 (ert-deftest monk-test-deferred-repair-is-skipped-not-flapping ()
   "A repair that signals `monk-deferred-error' reports skipped with its
 reason; the run converges in one pass (no change counted), nothing flaps,

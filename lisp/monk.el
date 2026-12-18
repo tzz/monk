@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-17.7"
+(defconst monk-build "2026-12-17.8"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -528,6 +528,7 @@ whose rendering is that string."
   (stopped-at-batch nil) ; index of the batch whose failures stopped the rest
   (last-pass-repaired 0)
   (repaired-by-pass nil)
+  (origin nil)          ; who started it, a short string the agent sets: "timed", "poke from X"
   (start-time (current-time))
   end-time)
 
@@ -2681,6 +2682,14 @@ with no connection to fill it, then the index is asked again."
        (signal 'monk-policy-error
                (list (format "Resource %S: bad :when guard: %s"
                              (oref resource name) (cadr err)))))))
+  ;; :only-if and :not-if are functions of the machine; a command list
+  ;; there reads like `monk-command's :unless and is not one
+  (dolist (slot '(only-if not-if))
+    (let ((guard (slot-value resource slot)))
+      (when (and guard (not (functionp guard)))
+        (signal 'monk-policy-error
+                (list (format "Resource %S: :%s must be a function of the machine, not %S"
+                              (oref resource name) slot guard))))))
   (push resource monk--compile-resources)
   resource)
 
@@ -3211,7 +3220,10 @@ better run than skipped."
               (let ((r (monk-node-resource target))
                     (m (monk-node-machine target)))
                 (and (monk-node-selected target)
-                     (not (monk-resource-skip-reason r m))
+                     ;; a guard that signals fails the target when it
+                     ;; runs; here it counts as not skipped, like a
+                     ;; check that signals counts as a change
+                     (not (condition-case nil (monk-resource-skip-reason r m) (error nil)))
                      (condition-case nil
                          (monk-check r m)
                        (error t)))))
@@ -3452,6 +3464,13 @@ execution model."
                  (let* ((mock (and monk--current-run (monk-run-mock monk--current-run)))
                         (dark (monk--machine-unreachable-p machine))
                         (offline nil)
+                        ;; a guard or an availability check that signals
+                        ;; for any reason but an unreachable machine fails
+                        ;; this resource alone: the pass goes on, as after
+                        ;; a failed check.  Before this, one `:only-if'
+                        ;; that was not a function ended the run and the
+                        ;; agent with it.
+                        (broken nil)
                         (reason (and (not dark) (monk-node-selected node)
                                      (or (condition-case err
                                              (monk-resource-skip-reason resource machine)
@@ -3459,17 +3478,19 @@ execution model."
                                                       (progn (monk--mark-unreachable machine (error-message-string err))
                                                              (setq dark (error-message-string err))
                                                              nil)
-                                                    (signal (car err) (cdr err)))))
+                                                    (setq broken (format "guard: %s" (error-message-string err)))
+                                                    nil)))
                                          ;; A mock run opens no connection,
                                          ;; so it cannot ask what is installed.
-                                         (and (not mock) (not dark)
+                                         (and (not mock) (not dark) (not broken)
                                               (condition-case err
                                                   (monk-resource-available-p resource machine)
                                                 (error (if (monk-unreachable-error-p err machine)
                                                            (progn (monk--mark-unreachable machine (error-message-string err))
                                                                   (setq dark (error-message-string err))
                                                                   nil)
-                                                         (signal (car err) (cdr err))))))
+                                                         (setq broken (format "availability: %s" (error-message-string err)))
+                                                         nil))))
                                          ;; A host the resource needs that does not
                                          ;; resolve: offline, per `monk-offline-policy'.
                                          ;; After the class's own availability (a
@@ -3486,6 +3507,7 @@ execution model."
                     (dark (cons 'unreachable dark))
                     ((not (monk-node-selected node))
                      (cons 'skip monk-skip-not-selected))
+                    (broken (cons 'failed broken))
                     (reason (cons 'skip reason))
                     (offline (cons 'offline offline))
                     (mock
@@ -3500,6 +3522,9 @@ execution model."
               (monk-result-comment result) (monk-unreachable-reason detail)))
        ((eq verdict 'skip)
         (setf (monk-result-status result) monk-status-skipped
+              (monk-result-comment result) detail))
+       ((eq verdict 'failed)
+        (setf (monk-result-status result) monk-status-failed
               (monk-result-comment result) detail))
        ;; `monk-offline-policy' kept: green, with the host in the comment
        ((eq verdict 'offline)
@@ -3871,7 +3896,12 @@ With DRY-RUN, report only."
            (offline-skip (and offline-host (not offline-kept) (monk-offline-comment offline-host)))
            (skips (mapcar (lambda (node)
                             (or (and (not (monk-node-selected node)) monk-skip-not-selected)
-                                (monk-resource-skip-reason (monk-node-resource node) m)
+                                ;; a guard that signals keeps its member
+                                ;; out of the group, with the error as
+                                ;; the reason, instead of ending the run
+                                (condition-case err
+                                    (monk-resource-skip-reason (monk-node-resource node) m)
+                                  (error (format "guard: %s" (error-message-string err))))
                                 unavailable
                                 offline-skip
                                 (let ((v (monk--requisite-verdict node nodes)))
@@ -4374,7 +4404,7 @@ what would fire.  Return the number that fired."
              (machine (monk-node-machine node))
              (refs (monk-resource-refs resource 'listen)))
         (when (and refs (monk-node-selected node) (monk--in-batch-p node)
-                   (not (monk-resource-skip-reason resource machine))
+                   (not (condition-case nil (monk-resource-skip-reason resource machine) (error nil)))
                    (monk-node-result node)
                    (not (monk-result-failed-p (monk-node-result node))))
           (let ((triggers (seq-filter
