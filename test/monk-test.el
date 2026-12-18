@@ -9941,7 +9941,20 @@ read from the pid file over TRAMP and reached through nc or socat."
                        (monk-agent--full-converge #'ignore t)
                        (should (= 1 (length converges)))))))
           (monk-agent--full-converge #'ignore t)
-          (should (= 2 (length converges))))))))
+          (should (= 2 (length converges))))
+        ;; a poke during a drift run of the watch waits for that run's
+        ;; end, which the watch hook serves; before it was lost until
+        ;; the next timed converge
+        (setq converges nil)
+        (let ((monk--current-run 'drift-run))
+          (monk-agent--full-converge #'ignore t)
+          (should-not converges)
+          (should monk-agent--converge-again))
+        (monk-agent--watch-run-done 'drift nil)
+        (should-not converges)
+        (monk-agent--watch-run-done 'run nil)
+        (should (equal '(t) converges))
+        (should-not monk-agent--converge-again)))))
 
 (ert-deftest monk-test-agent-poke-over-the-socket ()
   "`monk-agent-poke' sends `converge' to the pid file's socket; the agent

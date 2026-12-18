@@ -179,9 +179,12 @@ while sshd is down.  Cached per run under (reachable HOST PORT)."
         (eq cached 'yes)
       (let ((answer
              (condition-case nil
+                 ;; the host ssh would connect to: an alias of
+                 ;; ~/.ssh/config, or a short name that only ssh's
+                 ;; HostName spells out, does not resolve by itself
                  (let ((proc (make-network-process
                               :name (format "monk-reach-%s" host)
-                              :host host :service port :nowait t :noquery t)))
+                              :host (monk-network-ssh-hostname host) :service port :nowait t :noquery t)))
                    (unwind-protect
                        (let ((deadline (+ (float-time) timeout)))
                          (while (and (eq (process-status proc) 'connect)
