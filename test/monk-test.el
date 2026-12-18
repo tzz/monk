@@ -4378,14 +4378,17 @@ The git-push check prepares its one ssh the same way."
           (should (eq 'skipped (monk-test-status plan "far")))
           (should (string-match-p "not reachable" (monk-result-comment (monk-test-result plan "far"))))
           ;; one batch of the three dry runs; the unreachable one is not in it
-          (should (equal '(("rsync" "rsync" "rsync")) batches))))
+          (should (equal '(("rsync" "rsync" "rsync")) batches))
+          ;; the dry run's own time counts for its node, batched or not
+          (should (> (monk-result-duration (monk-test-result plan "sync0")) 0.001))))
       ;; the prepared command is the dry run itself
       (let* ((r (car (monk-compile m (lambda (_m) (monk-rsync "one" (list (concat dir "s0/")) (concat dir "d9/") :archive t)))))
              (command (monk-check-prepare r m)))
         (should (equal "rsync" (car command)))
         (should (member "--dry-run" command))
-        (should (equal (monk-check-finish r m (apply #'monk-exec m (car command) (cdr command)))
-                       (monk-check r m))))
+        (let ((exec (apply #'monk-exec m (car command) (cdr command))))
+          (should (numberp (monk-exec-seconds exec)))
+          (should (equal (monk-check-finish r m exec) (monk-check r m)))))
       ;; git-push: the inspection is one ssh, prepared when the host answers
       (let* ((r (car (monk-compile m (lambda (_m)
                                         (monk-git-push "push" dir "box:src/x" :reachable "box")))))

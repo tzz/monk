@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-18.5"
+(defconst monk-build "2026-12-18.6"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -1005,7 +1005,8 @@ SUDO, `~' is the home of root."
   "Result of running a command on a machine."
   command
   (exit-code 0)
-  (output ""))
+  (output "")
+  (seconds nil))                        ; wall time of the command, when it was timed
 
 (defun monk-exec-ok-p (exec)
   "Return non-nil when EXEC exited with zero."
@@ -1088,7 +1089,8 @@ Signal `monk-exec-error' on non-zero exit.")
       (monk-log 'debug "%s: exec %s %s" (oref m name) program
                 (mapconcat #'shell-quote-argument args " "))
       (with-temp-buffer
-        (let ((code
+        (let* ((started (float-time))
+               (code
                (condition-case err
                    (if (and sudo (not (monk-machine-local-p m)))
                        ;; remote sudo: TRAMP's synchronous path knows
@@ -1117,7 +1119,8 @@ Signal `monk-exec-error' on non-zero exit.")
                   127))))
           (monk-exec-create :command (cons program args)
                             :exit-code code
-                            :output (buffer-string)))))))
+                            :output (buffer-string)
+                            :seconds (- (float-time) started)))))))
 
 (defun monk-exec--synchronous (program args input)
   "Run PROGRAM with ARGS through `process-file', output into the current buffer.
@@ -1282,18 +1285,19 @@ overruns its timeout is stopped with `monk-exec-timeout-exit' and the
 note.  Remote sudo commands cannot run this way (TRAMP's password
 path is synchronous); they run one by one through `monk-exec'."
   (let* ((jobs (max 1 monk-parallel-jobs))
-         (slots nil)                    ; (INDEX PROC BUFFER DEADLINE PROGRAM TIMEOUT)
+         (slots nil)                    ; (INDEX PROC BUFFER DEADLINE PROGRAM TIMEOUT STARTED)
          (results (make-vector (length commands) nil))
          (pending (cl-loop for c in commands for i from 0 collect (cons i c))))
     (cl-flet ((finish (slot &optional exit)
                 ;; EXIT overrides the process's own: a command Monk
                 ;; stopped reports `monk-exec-timeout-exit', not SIGKILL
-                (pcase-let ((`(,i ,proc ,buffer ,_deadline ,_program ,_timeout) slot))
+                (pcase-let ((`(,i ,proc ,buffer ,_deadline ,_program ,_timeout ,started) slot))
                   (accept-process-output proc 0)
                   (aset results i
                         (monk-exec-create :command (process-command proc)
                                           :exit-code (or exit (process-exit-status proc))
-                                          :output (with-current-buffer buffer (buffer-string))))
+                                          :output (with-current-buffer buffer (buffer-string))
+                                          :seconds (- (float-time) started)))
                   (kill-buffer buffer)))
               (start-one (entry)
                 (pcase-let* ((`(,i ,program . ,args) entry)
@@ -1307,7 +1311,8 @@ path is synchronous); they run one by one through `monk-exec'."
                                 (mapconcat #'shell-quote-argument plain " "))
                       (condition-case err
                           (pcase-let ((`(,proc . ,buffer) (monk-exec--start m program plain input)))
-                            (list i proc buffer (and timeout (+ (float-time) timeout)) program timeout))
+                            (list i proc buffer (and timeout (+ (float-time) timeout)) program timeout
+                                  (float-time)))
                         (file-missing
                          (aset results i (monk-exec-create :command (cons program plain) :exit-code 127
                                                            :output (error-message-string err)))
@@ -1328,7 +1333,7 @@ path is synchronous); they run one by one through `monk-exec'."
                   (when (nth 3 slot) (setf (nth 3 slot) (+ (nth 3 slot) gap)))))))
           (run-hooks 'monk-exec-yield-functions)
           (dolist (slot (copy-sequence slots))
-            (pcase-let ((`(,_i ,proc ,buffer ,deadline ,program ,timeout) slot))
+            (pcase-let ((`(,_i ,proc ,buffer ,deadline ,program ,timeout ,_started) slot))
               (cond
                ((not (process-live-p proc))
                 (finish slot)
@@ -3555,8 +3560,10 @@ execution model."
         (monk--run-node-with-retry resource machine result verdict detail dry-run))))
     (if (eq (monk-result-status result) 'monk-deferred-repair)
         ;; a batch node between its check and its repair: not a result
-        ;; yet, nobody hears about it until the repair phase ran
-        (setf (monk-result-duration result) (- (float-time) start))
+        ;; yet, nobody hears about it until the repair phase ran; the
+        ;; prepared command's time rides along into that phase
+        (setf (monk-result-duration result) (+ (- (float-time) start)
+                                               (or (monk--parallel-elapsed node) 0)))
       (when (oref resource no-log)
         (monk-result-censor result))
       (setf (monk-result-duration result) (+ (- (float-time) start)
@@ -3567,7 +3574,9 @@ execution model."
     result))
 
 (defun monk--parallel-elapsed (node)
-  "Return the seconds NODE's check phase took in a batch, or nil."
+  "Return the seconds NODE spent in a batch before this step, or nil.
+Its prepared command's own time, and after the check phase that
+phase's time as well."
   (cdr (assq node monk--parallel-elapsed)))
 
 (defun monk--run-result-functions (result)
@@ -4019,6 +4028,11 @@ the same step.  A failure in one node is that node's result only."
            (monk--parallel-execs (cl-mapcar #'cons resources execs))
            (monk--parallel-phase 'check)
            (monk--parallel-defer-repairs (not dry-run)))
+      ;; the prepared command's own time counts for its node: a check
+      ;; that waited a minute in the batch must not read as 0.1 s
+      (cl-loop for node in batch for exec in execs
+               when (and exec (monk-exec-seconds exec))
+               do (push (cons node (monk-exec-seconds exec)) monk--parallel-elapsed))
       (cl-loop for node in batch for i from 0
                do (let ((r (monk--run-node node nodes dry-run)))
                     (when (eq (monk-result-status r) 'monk-deferred-repair)
