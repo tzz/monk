@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-18.2"
+(defconst monk-build "2026-12-18.3"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -694,6 +694,22 @@ value; resources use (MACHINE-NAME . TAG).  Salt's `__context__'."
   (let ((run (or run monk--current-run)))
     (when run (puthash key value (monk-run-context run)))
     value))
+
+(defvar monk--prepare-seconds nil
+  "Seconds the facts and the compile took before the run in progress was made.
+Set by `monk-orchestrate', read once by `monk--run-nodes' as the
+run's first phase: the run's own clock starts after them.")
+
+(defun monk-run-phase-note (run name)
+  "Record under NAME the seconds since the last note on RUN, or since its start.
+The notes accumulate as (NAME . SECONDS) in the run's context under
+`phases', oldest first, and go out with the run-end event."
+  (let* ((now (float-time))
+         (previous (or (monk-run-context-get 'phase-clock run)
+                       (float-time (monk-run-start-time run))))
+         (phases (monk-run-context-get 'phases run)))
+    (monk-run-context-put 'phase-clock now run)
+    (monk-run-context-put 'phases (append phases (list (cons name (- now previous)))) run)))
 
 (defun monk-run-context-clear (key &optional run)
   "Forget KEY in RUN, default the run in progress."
@@ -4571,6 +4587,9 @@ POLICY and OPTIONS are recorded on the run so `monk-apply' can repeat it."
         (pass 0)
         (continue t))
     (setq monk--current-run run)
+    (when monk--prepare-seconds
+      (monk-run-context-put 'phases (list (cons "prepare" monk--prepare-seconds)) run)
+      (setq monk--prepare-seconds nil))
     (dolist (cell monk--unreachable-at-compile)
       (monk-log 'warn "%s: unreachable: %s" (car cell) (cdr cell))
       (push cell (monk-run-unreachable run)))
@@ -4597,6 +4616,11 @@ POLICY and OPTIONS are recorded on the run so `monk-apply' can repeat it."
                                 (not (monk-run-mock run))
                                 (> repaired 0)
                                 (not (monk-run-flapping-p run))))))
+      ;; What the run spent outside its resources, by phase, for the
+      ;; ledger: the passes, then the listeners and each finish
+      ;; function by name.  A package check or an archive refresh in
+      ;; one of those shows in no resource's duration.
+      (monk-run-phase-note run "passes")
       ;; Listeners fire once, after the passes, whatever changed when.
       (unless (monk-run-mock run)
         (let ((fired (condition-case err
@@ -4604,12 +4628,14 @@ POLICY and OPTIONS are recorded on the run so `monk-apply' can repeat it."
                        (error (monk-log 'warn "listeners: %s" (error-message-string err)) 0))))
           (when (> fired 0)
             (monk-log 'info "%d listener(s) fired after convergence" fired))))
+      (monk-run-phase-note run "listeners")
       (monk--collect-rescued ordered run)
       (unless (monk-run-mock run)
         (dolist (function monk-run-finish-functions)
           (condition-case err
               (funcall function run ordered)
-            (error (monk-log 'warn "run finish %s: %s" function (error-message-string err))))))
+            (error (monk-log 'warn "run finish %s: %s" function (error-message-string err))))
+          (monk-run-phase-note run (symbol-name function))))
       (setq monk--current-run nil)
       (setf (monk-run-end-time run) (current-time))
       (monk-progress 'run-end :run run))
@@ -4693,7 +4719,9 @@ skipped.  Return a `monk-run'."
               (if dry-run " (dry run)" "")
               (if only (format ", only %d key(s) and dependents" (length only)) "")
               (if (or tags skip-tags) (format ", tags %S skip %S" tags skip-tags) ""))
-    (let ((nodes (monk--nodes-for machines policy)))
+    (let* ((prepare-start (float-time))
+           (nodes (monk--nodes-for machines policy)))
+      (setq monk--prepare-seconds (- (float-time) prepare-start))
       (when (or tags skip-tags)
         ;; Tag selection narrows :only, so requisites still pull in
         ;; what a selected resource needs.

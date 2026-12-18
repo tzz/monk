@@ -234,6 +234,8 @@ A plain string, from an older event, becomes one rendered entry."
     ,@(when (eq kind 'run-end)
         `((seconds . ,(float-time (time-subtract (or (monk-run-end-time run) (current-time))
                                                   (monk-run-start-time run))))
+          (phases . ,(mapcar (lambda (cell) (cons (intern (car cell)) (cdr cell)))
+                             (monk-run-context-get 'phases run)))
           (passes . ,(monk-run-passes run))
           (ok . ,(if (monk-run-ok-p run) t :false))
           (exit_code . ,(monk-run-exit-code run))
