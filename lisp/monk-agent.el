@@ -337,6 +337,7 @@ The line names the run's origin, so a run a session asked for over the
 socket does not read like a timer run.  Changed and failed results were
 printed as they finished by `monk-cli'; on a terminal they scrolled
 above the status line."
+  (setf (monk-run-origin run) monk-agent--run-origin)
   (monk-agent-record run)
   (monk-agent--etcd (lambda () (monk-etcd-publish-run run)))
   (monk-agent--announce run)
