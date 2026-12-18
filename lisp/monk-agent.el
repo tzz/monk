@@ -1072,10 +1072,24 @@ runs is remembered and served right after."
       (setq monk-agent--converge-again t)
     (let ((monk-agent--converging t))
       (monk-agent--full-converge-1 policy timed))
-    (when monk-agent--converge-again
-      (setq monk-agent--converge-again nil)
-      (monk-agent--full-converge policy timed))
-    (monk-agent--serve-queued-requests)))
+    (monk-agent--serve-after-run)))
+
+(defun monk-agent--serve-after-run ()
+  "Serve what waited for the run that just ended.
+A converge asked for meanwhile (a poke, a source edit), on the timed
+path, then the queued plan and run requests.  Called after a full
+converge, after a socket plan or run, and after a drift run of the
+watch: a poke that lands during a drift run was lost until the hour
+before the watch called this too."
+  (when monk-agent--converge-again
+    (setq monk-agent--converge-again nil)
+    (monk-agent--full-converge monk-agent--policy t))
+  (monk-agent--serve-queued-requests))
+
+(defun monk-agent--watch-run-done (kind _data)
+  "Watch hook: after a drift run, serve what waited for it."
+  (when (eq kind 'run)
+    (monk-agent--serve-after-run)))
 
 (defvar monk-agent--ssh-agent nil
   "The (PATH . SOURCE) of the ssh agent as of the last converge, for change notes.")
@@ -1220,6 +1234,7 @@ is already recorded."
     (setq monk-agent--policy policy)
     (monk-agent-serve-local)
     (monk-agent--full-converge policy)
+    (add-hook 'monk-watch-functions #'monk-agent--watch-run-done)
     (monk-watch-start m policy)
     (when monk-agent-source-watch (monk-agent-source-watch-start))
     (monk-cli-idle-start #'monk-agent--idle-text)
@@ -1251,6 +1266,7 @@ is already recorded."
       (setq monk-agent--full-timer nil
             monk-agent--etcd-timer nil)
       (monk-watch-stop)
+      (remove-hook 'monk-watch-functions #'monk-agent--watch-run-done)
       (monk-agent-source-watch-stop)
       (monk-agent-stop-local)
       (monk-cli-idle-stop)
@@ -1764,11 +1780,7 @@ machine is of interest to a session."
          (monk-run-report run)
          (unless subscribed
            (monk-agent--respond (monk-event-run 'run-end run)))
-         ;; a source edit or a poke that fired during this run
-         (when monk-agent--converge-again
-           (setq monk-agent--converge-again nil)
-           (monk-agent--full-converge monk-agent--policy t))
-         (monk-agent--serve-queued-requests)))
+         (monk-agent--serve-after-run)))
       (_
        (monk-agent--respond `((op . ,(or op "")) (ok . :false)
                               (error . ,(format "unknown op; expected one of %s"
