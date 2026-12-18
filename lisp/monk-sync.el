@@ -321,13 +321,19 @@ Entries that `monk-rsync-not-a-change-regexp' names are not counted."
 (defconst monk-rsync-repair-args '("--itemize-changes" "--out-format=%i %n")
   "Arguments that make the real transfer name what it did, line by line.")
 
+(defun monk--rsync-command (r m dry-run)
+  "Return the rsync command for R on M, (PROGRAM . ARGS) for `monk-exec'.
+With DRY-RUN, itemize only.  The real run itemizes too, so the repair
+comment can name the items."
+  (append (list monk-rsync-program)
+          (if dry-run monk-rsync-check-args monk-rsync-repair-args)
+          (monk--rsync-arguments r m)
+          (list :sudo (oref r sudo))))
+
 (defun monk--rsync-run (r m dry-run)
-  "Run rsync for R on M.  With DRY-RUN, itemize only.  Return the `monk-exec'.
-The real run itemizes too, so the repair comment can name the items."
-  (apply #'monk-exec m monk-rsync-program
-         (append (if dry-run monk-rsync-check-args monk-rsync-repair-args)
-                 (monk--rsync-arguments r m)
-                 (list :sudo (oref r sudo)))))
+  "Run rsync for R on M.  With DRY-RUN, itemize only.  Return the `monk-exec'."
+  (let ((command (monk--rsync-command r m dry-run)))
+    (apply #'monk-exec m (car command) (cdr command))))
 
 (defconst monk-rsync-comment-items 3
   "How many synced items the repair comment names before it counts the rest.")
@@ -337,8 +343,30 @@ The real run itemizes too, so the repair comment can name the items."
   (if (string-match monk-rsync-item-regexp line) (match-string 2 line) line))
 
 (cl-defmethod monk-check ((r monk-rsync-resource) (m monk-machine))
-  (let ((exec (monk--rsync-run r m t)))
-    (cond
+  (monk-rsync--changes r m (monk--rsync-run r m t)))
+
+;; The check is one rsync dry run with no shared state, so the syncs
+;; to one host overlap: the batch runs the dry runs together
+;; (`monk-resource-parallel-p' holds by default) and each reads its
+;; own back.  Without this, a run with a dozen syncs paid them one
+;; after another.
+
+(cl-defmethod monk-check-prepare-p ((_r monk-rsync-resource))
+  t)
+
+(cl-defmethod monk-check-prepare ((r monk-rsync-resource) (m monk-machine))
+  "The dry run of R on M, unless R cannot run there: no rsync, host unreachable.
+The node reports the reason itself, from its plain path."
+  (and (not (monk-resource-available-p r m))
+       (monk--rsync-command r m t)))
+
+(cl-defmethod monk-check-finish ((r monk-rsync-resource) (m monk-machine) exec)
+  (monk-rsync--changes r m exec))
+
+(defun monk-rsync--changes (r m exec)
+  "Return the changes of R on M from EXEC, its dry run.
+Signals as `monk-check' does."
+  (cond
      ;; the machine slept while rsync ran: interrupted, not failed; the
      ;; next converge does the sync
      ((and (not (monk-exec-ok-p exec)) (monk-exec-slept-p exec))
@@ -386,7 +414,7 @@ The real run itemizes too, so the repair comment can name the items."
           (list :sync changed
                 :degree (if (and total (> total 0))
                             (max 0.0 (/ (float (- total (length changed))) total))
-                          0.0))))))))
+                          0.0)))))))
 
 (cl-defmethod monk-repair ((r monk-rsync-resource) (m monk-machine) changes)
   "Transfer R to its destination on M.  The comment names what rsync moved.
@@ -499,16 +527,23 @@ A first push of a large history goes past the limit meant for stuck transfers.")
 Each %s is the quoted path.  A repository with no commits yet prints
 an empty head.")
 
-(defun monk-git-push--remote-state (r m)
-  "Ask the host of R, from M, about the destination checkout.
-Return a plist: :absent t, :exists t (something there that is not a
-repository), or :head SHA (nil when unborn), :branch NAME, :dirty FILES."
+(defun monk-git-push--inspect-command (r)
+  "Return the ssh command that asks the host of R about the destination checkout."
   (pcase-let* ((`(,host . ,path) (monk-git-push--destination r))
                (quoted (shell-quote-argument path))
-               (transport (monk-git-push--transport r))
-               (exec (apply #'monk-exec m (car transport)
-                            (append (cdr transport)
-                                    (list host (format monk-git-push-inspect-script quoted quoted quoted))))))
+               (transport (monk-git-push--transport r)))
+    (append transport (list host (format monk-git-push-inspect-script quoted quoted quoted)))))
+
+(defun monk-git-push--remote-state (r m &optional exec)
+  "Ask the host of R, from M, about the destination checkout.
+With EXEC, the result of `monk-git-push--inspect-command' already run,
+read that instead of asking.  Return a plist: :absent t, :exists t
+\(something there that is not a repository), or :head SHA (nil when
+unborn), :branch NAME, :dirty FILES."
+  (pcase-let* ((`(,host . ,path) (monk-git-push--destination r))
+               (exec (or exec
+                         (let ((command (monk-git-push--inspect-command r)))
+                           (apply #'monk-exec m (car command) (cdr command))))))
     (unless (monk-exec-ok-p exec)
       (signal 'monk-resource-error
               (list (format "%s: could not ask %s about %s (ssh exit %d): %s"
@@ -559,9 +594,28 @@ An unknown COMMIT (made on the host, never here) is not."
            (format "%s is not reachable" (oref r reachable)))))
 
 (cl-defmethod monk-check ((r monk-git-push-resource) (m monk-machine))
+  (monk-git-push--changes r m nil))
+
+;; One ssh asks the host; the local git calls are cheap.  So the pushes
+;; to one host ask together, as the syncs do.
+
+(cl-defmethod monk-check-prepare-p ((_r monk-git-push-resource))
+  t)
+
+(cl-defmethod monk-check-prepare ((r monk-git-push-resource) (m monk-machine))
+  "The inspection of R's destination, unless R cannot run on M."
+  (and (not (monk-resource-available-p r m))
+       (monk-git-push--inspect-command r)))
+
+(cl-defmethod monk-check-finish ((r monk-git-push-resource) (m monk-machine) exec)
+  (monk-git-push--changes r m exec))
+
+(defun monk-git-push--changes (r m exec)
+  "Return the changes of R on M.
+EXEC is the inspection's result, or nil to ask the host now."
   (pcase-let* ((`(,tip ,_branch ,remote-branch) (monk-git-push--local r m))
                (`(,host . ,path) (monk-git-push--destination r))
-               (state (monk-git-push--remote-state r m))
+               (state (monk-git-push--remote-state r m exec))
                (changes nil))
     (cond
      ((plist-get state :exists)

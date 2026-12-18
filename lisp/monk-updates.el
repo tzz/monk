@@ -175,6 +175,18 @@ both changed the answer.  Zero looks on every full run."
   "Make the next full run look for pending updates whatever the interval."
   (setq monk-updates--last nil))
 
+(defun monk-updates-pending-p (machine name)
+  "Return non-nil when the last look found NAME pending on MACHINE.
+`unknown' before any look in this process: the caller asks the
+manager itself then."
+  (if (null monk-updates--last)
+      'unknown
+    (seq-some (lambda (group)
+                (and (equal (oref (monk-update-group-machine group) name) (oref machine name))
+                     (assoc name (monk-update-group-entries group))
+                     t))
+              (cdr monk-updates--last))))
+
 (defun monk-updates--package-repaired-p (nodes)
   "Return non-nil when a package resource among NODES repaired this run."
   (seq-some (lambda (node)
