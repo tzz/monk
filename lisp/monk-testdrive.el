@@ -716,6 +716,9 @@ so `~' in the policy lands there."
       (let* ((printed nil) (ran nil) (converges 0)
              (monk-updates-emacs nil)
              (monk-updates-exclude '("\\`emacs-plus@"))
+             ;; the look must happen here, not be the one an earlier
+             ;; step's converge made within `monk-updates-interval'
+             (monk-updates--last nil)
              (monk-agent--updates nil) (monk-agent--queued-key-actions nil)
              (monk-agent--converging nil) (monk-agent--policy #'ignore)
              (monk-agent--subscribers nil)

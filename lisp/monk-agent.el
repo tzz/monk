@@ -593,6 +593,8 @@ served the queue and found the list empty, says so and stops."
   (let ((groups (cdr monk-agent--updates))
         (bold (monk-cli--color "1" "monk-agent")))
     (setq monk-agent--updates nil)
+    ;; the converge after must look again, whatever the interval
+    (monk-updates-forget)
     (if (null groups)
         (monk-cli-print-line (format "%s `P': nothing pending" bold))
     (monk-cli-print-line (format "%s `P': upgrading %d package%s in %d group%s; answer any prompts here"
