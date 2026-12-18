@@ -88,6 +88,15 @@ the state; `~/.local/share/monk/load-path.el' without one.  The init
 file loads it when it exists; see `monk-dev-load-path-content'."
   :type 'string)
 
+(defcustom monk-dev-fetch-timeout 30
+  "Seconds one fetch may take when `monk-dev-status' fetches first.
+The d, D and U keys of the agent and the summary in *monk-dev* fetch
+every checkout before they count; a forge that does not answer would
+otherwise hold the agent's terminal for `monk-exec-timeout' per
+checkout, with nothing on the screen.  A fetch cut short reads as
+`fetch failed' in the summary."
+  :type 'natnum)
+
 (defconst monk-dev-remote "origin"
   "The remote a clone gets, and the one a branch with no configuration follows.
 A branch's own `branch.NAME.remote' wins, and a push goes where
@@ -748,7 +757,8 @@ fork that pulls from one remote and pushes to another reads right."
                    (setf (monk-dev-state-error state)
                          (format "fetch failed: %s" (string-trim (monk-exec-output exec))))))
                present
-               (monk-dev--git-commands machine resources-present "fetch" "--quiet" "--all")))
+               (monk-dev--git-commands machine resources-present "fetch" "--quiet" "--all"
+                                       :timeout monk-dev-fetch-timeout)))
     (when present
       ;; the branch and the files, the two refs, then the counts against them
       (cl-mapc (lambda (state status upstream)
@@ -1173,6 +1183,11 @@ the cache fills them, as `monk-check-policy' does."
   "Return the states of the agent's checkouts, after a FETCH when asked.
 Nil, with a line, when the policy has none."
   (let ((resources (monk-dev--agent-resources)))
+    (when (and resources fetch)
+      ;; the fetches hold the terminal; say so first, with the bound
+      (monk-cli-print-line (format "%s fetching %d checkout%s, %ds each at most"
+                                   (monk-cli--color "90" "monk-dev") (length resources)
+                                   (if (= 1 (length resources)) "" "s") monk-dev-fetch-timeout)))
     (and resources (monk-dev-status (monk-dev--agent-machine) resources fetch))))
 
 (defun monk-dev--summary-now ()
