@@ -60,6 +60,14 @@ commits it is behind its upstream."
   :type 'boolean
   :group 'monk)
 
+(defcustom monk-updates-emacs-timeout 120
+  "Seconds the child Emacs may take to list the pending packages.
+It refreshes the archives first; one that does not answer held a
+run for five minutes before this bound, and the answer is the same
+an hour later."
+  :type 'natnum
+  :group 'monk)
+
 (defcustom monk-updates-emacs-program "emacs"
   "The Emacs that answers about packages on a machine, found on its PATH."
   :type 'string
@@ -148,6 +156,47 @@ the class-init, so the manager's answer about updates is current.")
 
 ;;;; Collecting, once per run
 
+(defcustom monk-updates-interval 86400
+  "Seconds between two looks for pending updates by one process.
+A look asks every package manager the run drove and a child Emacs
+about its archives: 13 to 16 s after the resources of a laptop run,
+five minutes when a forge limps.  Within the interval a full run
+reuses the last answer, so the `p' list and the status file stay
+filled.  A run that repaired a package resource looks again at once,
+and so does the converge after an upgrade (`monk-updates-forget'):
+both changed the answer.  Zero looks on every full run."
+  :type 'natnum
+  :group 'monk)
+
+(defvar monk-updates--last nil
+  "(TIME . GROUPS) of the last look by this process; see `monk-updates-interval'.")
+
+(defun monk-updates-forget ()
+  "Make the next full run look for pending updates whatever the interval."
+  (setq monk-updates--last nil))
+
+(defun monk-updates--package-repaired-p (nodes)
+  "Return non-nil when a package resource among NODES repaired this run."
+  (seq-some (lambda (node)
+              (let ((result (monk-node-result node)))
+                (and result
+                     (cl-typep (monk-node-resource node) 'monk-package-resource)
+                     (memq (monk-result-status result) (list monk-status-repaired monk-status-partial)))))
+            nodes))
+
+(defun monk-updates--look (run nodes)
+  "Ask every source about every reachable machine of RUN; return the groups.
+NODES are the run's nodes."
+  (let ((groups nil))
+    (dolist (m (monk-run-machines run))
+      (unless (assoc (oref m name) (monk-run-unreachable run))
+        (dolist (source monk-updates-sources)
+          (condition-case err
+              (setq groups (append groups (funcall source m run nodes)))
+            (error (monk-log 'warn "%s: updates source %s: %s"
+                             (oref m name) source (error-message-string err)))))))
+    groups))
+
 (defun monk-updates-collect (run nodes)
   "Find the pending updates on every reachable machine of RUN and record them.
 NODES are the run's nodes.  Runs from `monk-run-finish-functions'.
@@ -157,17 +206,19 @@ and the mark that the check ran, in the run's context.
 Only a full apply looks: a dry run and a partial run (a watch's drift
 run, `:only', tags) leave the context alone, so a plan from a session
 or a drift run every few seconds does not refresh archives and fetch
-repositories each time.  The agent's hourly converge is the cadence."
+repositories each time.  Within `monk-updates-interval' of the last
+look the answer is the last one, unless a package resource repaired."
   (when (and (not (monk-run-dry-run run))
              (zerop (monk-run-unselected-count run)))
-    (let ((groups nil))
-      (dolist (m (monk-run-machines run))
-        (unless (assoc (oref m name) (monk-run-unreachable run))
-          (dolist (source monk-updates-sources)
-            (condition-case err
-                (setq groups (append groups (funcall source m run nodes)))
-              (error (monk-log 'warn "%s: updates source %s: %s"
-                               (oref m name) source (error-message-string err)))))))
+    (let* ((age (and monk-updates--last (float-time (time-since (car monk-updates--last)))))
+           (reuse (and age (> monk-updates-interval 0) (< age monk-updates-interval)
+                       (not (monk-updates--package-repaired-p nodes))))
+           (groups (if reuse
+                       (cdr monk-updates--last)
+                     (monk-updates--look run nodes))))
+      (if reuse
+          (monk-log 'info "pending updates: the look of %s ago reused" (monk-format-duration age))
+        (setq monk-updates--last (cons (current-time) groups)))
       (monk-run-context-put monk-run-pending-updates-key groups run)
       (monk-run-context-put 'pending-updates-count (monk-updates-count groups) run)
       (monk-run-context-put 'pending-updates-checked t run)
@@ -419,7 +470,8 @@ Nothing when `monk-updates-emacs' is off or M has no
                                            (oref m name) setup)
                                  nil))
                       (monk-exec m monk-updates-emacs-program "--batch" "--eval"
-                                 (monk-updates-emacs-form 'pending))))
+                                 (monk-updates-emacs-form 'pending)
+                                 :timeout monk-updates-emacs-timeout)))
            (found (and exec (monk-updates-emacs-read (monk-exec-output exec)))))
       (cond
        ((null exec) nil)

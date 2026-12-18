@@ -39,6 +39,10 @@
 ;; Tests never read personal files; the one test of that source binds
 ;; it on with a fake program.
 (setq monk-updates-emacs nil)
+;; Every full converge below looks for pending updates afresh: the
+;; per-process reuse within `monk-updates-interval' would hand one
+;; test's answer to the next.  The one test of the reuse binds it on.
+(setq monk-updates-interval 0)
 
 (defconst monk-test-fake-facts
   '((kernel . "Linux") (arch . "x86_64") (nodename . "testbox.local")
@@ -10426,6 +10430,51 @@ not look."
                                    :passes 1 :only (list (cons "testbox" "set")))))
         (should-not (monk-run-pending-updates-checked-p run))
         (should-not (seq-find (lambda (c) (equal (cadr c) "outdated")) calls))))))
+
+(ert-deftest monk-test-updates-look-reused-within-the-interval ()
+  "Within `monk-updates-interval' a full run reuses the last look: the
+managers are not asked, the run still carries the groups.  A run that
+repaired a package resource looks again, and so does the run after
+`monk-updates-forget'.  The look itself is bounded on the child Emacs."
+  (let* ((m (monk-test-machine)) (monk-log-level nil) (calls nil)
+         (monk-updates-emacs nil)
+         (monk-updates-interval 86400)
+         (monk-updates--last nil)
+         (installed "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}")
+         (outdated (lambda () (seq-count (lambda (c) (equal c '("brew" "outdated" "--verbose" "--formula"))) calls))))
+    (cl-letf (((symbol-function 'monk-exec)
+               (lambda (_m program &rest args)
+                 (let ((plain (seq-take-while #'stringp args)))
+                   (push (cons program plain) calls)
+                   (pcase (cons program plain)
+                     (`("brew" "info" "--json=v2" "--installed") (monk-exec-create :exit-code 0 :output installed))
+                     (`("brew" "outdated" "--verbose" "--formula")
+                      (monk-exec-create :exit-code 0 :output "node (23.1.0) < 23.2.0\n"))
+                     (_ (monk-exec-create :exit-code 0 :output ""))))))
+              ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
+              ((symbol-function 'monk-network-up-p) (lambda () t))
+              ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
+      (let ((policy (lambda (_m) (monk-brew "set" '("jq") :classes nil))))
+        ;; the first full run looks
+        (let ((run (monk-converge m policy :passes 1)))
+          (should (= 1 (monk-run-pending-updates-count run)))
+          (should (= 1 (funcall outdated))))
+        ;; the second reuses: no question, the same answer
+        (let ((run (monk-converge m policy :passes 1)))
+          (should (monk-run-pending-updates-checked-p run))
+          (should (= 1 (monk-run-pending-updates-count run)))
+          (should (= 1 (funcall outdated))))
+        ;; a package resource that repaired: a fresh look
+        (let ((run (monk-converge m (lambda (_m) (monk-brew "more" '("jq" "rg") :classes nil)) :passes 1)))
+          (should (eq 'repaired (monk-test-status run "more")))
+          (should (= 2 (funcall outdated))))
+        ;; forgotten: a fresh look
+        (monk-updates-forget)
+        (monk-converge m policy :passes 1)
+        (should (= 3 (funcall outdated)))
+        ;; and not again right after
+        (monk-converge m policy :passes 1)
+        (should (= 3 (funcall outdated)))))))
 
 (ert-deftest monk-test-status-file-written-after-a-full-converge ()
   "A full apply writes `monk-status-file': the pending update groups,
