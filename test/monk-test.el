@@ -4342,6 +4342,61 @@ terminal and every redraw after a resize left a copy of it behind."
         (should (= 2 (monk-run-passes run))))
       (should (eq 'kept (monk-test-status (monk-test-converge policy) "mirror"))))))
 
+(ert-deftest monk-test-sync-checks-run-as-one-batch ()
+  "Several rsyncs in one policy prepare their dry runs and the batch runs
+them together through `monk-exec-batch'; each node reads its own
+result back and the verdicts are the plain check's.  A sync whose
+host is unreachable prepares nothing and is skipped on its own path.
+The git-push check prepares its one ssh the same way."
+  (skip-unless (executable-find "rsync"))
+  (require 'monk-sync)
+  (monk-test-with-tmpdir dir
+    (let* ((m (monk-test-machine)) (monk-log-level nil)
+           (batches nil)
+           (policy (lambda (_m)
+                     (dotimes (i 3)
+                       (let ((src (format "%ss%d/" dir i)) (dst (format "%sd%d/" dir i)))
+                         (monk-rsync (format "sync%d" i) (list src) dst :archive t)))
+                     (monk-rsync "far" (list (concat dir "s0/")) "nowhere.invalid:tmp/"
+                                 :reachable "nowhere.invalid"))))
+      (dotimes (i 3)
+        (make-directory (format "%ss%d" dir i) t)
+        (with-temp-file (format "%ss%d/f" dir i) (insert "x\n")))
+      ;; d1 already has the file: sync1 is kept, the others would repair
+      (make-directory (concat dir "d1") t)
+      (copy-file (concat dir "s1/f") (concat dir "d1/f") nil t)
+      (cl-letf* ((real-batch (symbol-function 'monk-exec-batch))
+                 ((symbol-function 'monk-exec-batch)
+                  (lambda (machine commands)
+                    (push (mapcar #'car commands) batches)
+                    (funcall real-batch machine commands)))
+                 ((symbol-function 'monk-host-reachable-p) (lambda (&rest _) nil)))
+        (let ((plan (monk-plan m policy)))
+          (should (eq 'would-repair (monk-test-status plan "sync0")))
+          (should (eq 'kept (monk-test-status plan "sync1")))
+          (should (eq 'would-repair (monk-test-status plan "sync2")))
+          (should (eq 'skipped (monk-test-status plan "far")))
+          (should (string-match-p "not reachable" (monk-result-comment (monk-test-result plan "far"))))
+          ;; one batch of the three dry runs; the unreachable one is not in it
+          (should (equal '(("rsync" "rsync" "rsync")) batches))))
+      ;; the prepared command is the dry run itself
+      (let* ((r (car (monk-compile m (lambda (_m) (monk-rsync "one" (list (concat dir "s0/")) (concat dir "d9/") :archive t)))))
+             (command (monk-check-prepare r m)))
+        (should (equal "rsync" (car command)))
+        (should (member "--dry-run" command))
+        (should (equal (monk-check-finish r m (apply #'monk-exec m (car command) (cdr command)))
+                       (monk-check r m))))
+      ;; git-push: the inspection is one ssh, prepared when the host answers
+      (let* ((r (car (monk-compile m (lambda (_m)
+                                        (monk-git-push "push" dir "box:src/x" :reachable "box")))))
+             (command (cl-letf (((symbol-function 'monk-host-reachable-p) (lambda (&rest _) t)))
+                        (monk-check-prepare r m))))
+        (should (equal "ssh" (car command)))
+        (should (member "box" command))
+        (should (string-match-p "git rev-parse HEAD" (car (last command))))
+        (cl-letf (((symbol-function 'monk-host-reachable-p) (lambda (&rest _) nil)))
+          (should-not (monk-check-prepare r m)))))))
+
 (ert-deftest monk-test-rsync-follow-links-file-list ()
   "Several file sources with -L land as files in the destination directory."
   (skip-unless (executable-find "rsync"))

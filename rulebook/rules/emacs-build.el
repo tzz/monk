@@ -26,6 +26,7 @@
 ;;; Code:
 
 (require 'rulebook)
+(require 'monk-updates)
 
 (declare-function monk-detach "monk-detach" (name policy-file function &optional wait-for-me))
 (declare-function monk-detach-write "monk-detach" (name policy-file function &optional wait-pid))
@@ -88,19 +89,37 @@ versioned keg by itself."
                        (version< (match-string 1 name) want)))
                 (monk--brew-installed-names m))))
 
+(defun rulebook-emacs-probe (m formula)
+  "Start FORMULA's Emacs on M once per run; return (STARTED COMMIT BINARY).
+STARTED is nil with the last line of the failure when the binary does
+not start; COMMIT is `emacs-repository-version' when the build knows
+it, else nil; BINARY is its path.  Nil when FORMULA is not installed.
+One start answers both questions: an Emacs with native compilation
+takes a moment to come up, and the check asked twice before."
+  (monk-with-run-cache (list 'emacs-probe (oref m name) formula)
+    (let* ((prefix (monk-brew-opt-prefix m formula))
+           (binary (and prefix (concat prefix "Emacs.app/Contents/MacOS/Emacs"))))
+      (cond
+       ((null prefix) nil)
+       ((not (file-executable-p binary)) (list nil nil binary))
+       (t (let ((exec (monk-exec m binary "--batch" "--no-init-file"
+                                 "--eval" "(princ (or emacs-repository-version \"\"))")))
+            (if (monk-exec-ok-p exec)
+                (let ((v (string-trim (monk-exec-output exec))))
+                  (list t (and (string-match-p "\\`[0-9a-f]\\{7,40\\}\\'" v) v) binary))
+              (list nil (car (last (split-string (monk-exec-output exec) "\n" t))) binary))))))))
+
 (defun rulebook-emacs-broken-p (m formula)
   "Return a reason when FORMULA's Emacs on M does not start, else nil.
 The `Library not loaded' case after a dependency upgrade: brew says
-the formula is fine, the binary is not.  A smoke test tells."
-  (let* ((prefix (monk-brew-opt-prefix m formula))
-         (binary (and prefix (concat prefix "Emacs.app/Contents/MacOS/Emacs"))))
-    (cond
-     ((null prefix) nil)                ; not installed: brew install handles it
-     ((not (file-executable-p binary)) (format "%s is missing" binary))
-     (t (let ((exec (monk-exec m binary "--batch" "--no-init-file" "--eval" "(kill-emacs 0)")))
-          (unless (monk-exec-ok-p exec)
-            (format "%s does not start: %s" (file-name-nondirectory binary)
-                    (car (last (split-string (monk-exec-output exec) "\n" t))))))))))
+the formula is fine, the binary is not.  The smoke test tells."
+  (pcase (rulebook-emacs-probe m formula)
+    ('nil nil)                          ; not installed: brew install handles it
+    (`(nil ,_ ,binary) (if (file-executable-p binary)
+                           (format "%s does not start: %s" (file-name-nondirectory binary)
+                                   (cadr (rulebook-emacs-probe m formula)))
+                         (format "%s is missing" binary)))
+    (_ nil)))
 
 (defconst rulebook-emacs-commit-marker-name ".monk-source-commit"
   "File under the formula's keg: the upstream commit it was built from.
@@ -129,15 +148,8 @@ A git build knows it as `emacs-repository-version'.  A tarball build,
 emacs-plus for one, does not; then the marker Monk wrote after the
 last build answers (`rulebook-emacs-commit-marker-path').  Nil when
 neither knows."
-  (let* ((prefix (monk-brew-opt-prefix m formula))
-         (binary (and prefix (concat prefix "Emacs.app/Contents/MacOS/Emacs"))))
-    (or (when (and binary (file-executable-p binary))
-          (let ((exec (monk-exec m binary "--batch" "--no-init-file"
-                                 "--eval" "(princ (or emacs-repository-version \"\"))")))
-            (and (monk-exec-ok-p exec)
-                 (let ((v (string-trim (monk-exec-output exec))))
-                   (and (string-match-p "\\`[0-9a-f]\\{7,40\\}\\'" v) v)))))
-        (rulebook-emacs-marker-commit m formula))))
+  (or (cadr (rulebook-emacs-probe m formula))
+      (rulebook-emacs-marker-commit m formula)))
 
 (defun rulebook-emacs-upstream-commit (m)
   "Return the commit a rebuild on M would compile, or nil when offline.
@@ -181,6 +193,16 @@ one did; without it, the two ids."
      (t (format "built from %s, upstream master is at %s"
                 (substring have 0 10) (substring want 0 10))))))
 
+(defun rulebook-emacs-brew-outdated-p (m formula)
+  "Return non-nil when brew calls FORMULA on M outdated.
+From the last look for pending updates when there was one, which
+costs nothing; `brew outdated' itself, a second of Ruby, only before
+any look."
+  (let ((pending (monk-updates-pending-p m formula)))
+    (if (eq pending 'unknown)
+        (monk-brew-outdated-p m formula)
+      pending)))
+
 (defun rulebook-emacs-rebuild-reason (m formula &optional on-request)
   "Return why FORMULA on M must be rebuilt, or nil when the build is current.
 In order: forced; broken binary; brew calls it outdated (a formula
@@ -193,7 +215,7 @@ timed check has no way to see a change there."
     (cond
      ((rulebook-emacs-forced-p) "forced rebuild")
      (broken broken)
-     ((monk-brew-outdated-p m formula) "brew says outdated")
+     ((rulebook-emacs-brew-outdated-p m formula) "brew says outdated")
      (t (let ((have (rulebook-emacs-installed-commit m formula))
               (want (rulebook-emacs-upstream-commit m)))
           (cond
