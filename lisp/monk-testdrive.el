@@ -77,6 +77,7 @@
 (declare-function monk-history-runs "monk-history")
 (declare-function monk-history-run "monk-history")
 (declare-function monk-history-repairs "monk-history")
+(declare-function monk-history-path "monk-history")
 (declare-function monk-dev-resources "monk-dev" (projects machine))
 (declare-function monk-dev-agent-key-summary "monk-dev")
 
@@ -736,7 +737,7 @@ so `~' in the policy lands there."
                   ((symbol-function 'monk-network-up-p) (lambda () t))
                   ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
           (let* ((run (monk-converge (monk-testdrive--machine)
-                                     (lambda (_m) (monk-brew "tools" '("jq") :classes nil))
+                                     (lambda (_m) (monk-brew "tools" '("jq" "ffmpeg" "node") :classes nil))
                                      :passes 1))
                  (groups (monk-run-pending-updates run)))
             ;; the agent keeps what its report saw; p and U read that
@@ -751,7 +752,7 @@ so `~' in the policy lands there."
                    (format "count %d: %S" (monk-run-pending-updates-count run)
                            (mapcar #'monk-update-group-entries groups)))
              (cons (string-match-p "updates: 2" (monk-cli-summary-line run)) "summary line lacks updates: 2")
-             (cons (seq-some (lambda (l) (string-match-p "brew    2  ffmpeg 7.1 -> 7.1.1, node 23.1.0 -> 23.2.0" l)) printed)
+             (cons (seq-some (lambda (l) (string-match-p "brew    2  ffmpeg\\* 7.1 -> 7.1.1, node\\* 23.1.0 -> 23.2.0" l)) printed)
                    (format "p: %S" printed))
              (cons (equal '("env HOMEBREW_NO_AUTO_UPDATE\\=1 brew upgrade ffmpeg node") ran)
                    (format "U ran %S" ran))

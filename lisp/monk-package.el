@@ -138,8 +138,8 @@ OLD nil or empty, a package that is new on the machine, gives \"-> NEW\"."
       (format "-> %s" new)
     (format "%s -> %s" old new)))
 
-(defun monk-package--installed (r m)
-  "Return the installed names for R on M, cached for the run per class."
+(defun monk-package-run-installed-names (r m)
+  "Return the installed names for R's manager on M, cached for the run per class."
   (monk-with-run-cache (list 'package-installed (oref m name) (eieio-object-class-name r))
     (monk-package-installed-names r m)))
 
@@ -153,12 +153,12 @@ Changes: :install, :remove, :upgrade, :hold, :unhold, each a name
 list, and :degree over the whole set."
   (let* ((names (oref r packages))
          (state (oref r state))
-         (installed (and (not (eq state 'absent)) (monk-package--installed r m)))
+         (installed (and (not (eq state 'absent)) (monk-package-run-installed-names r m)))
          (present-p (lambda (n) (monk-package-name-matches-p r n installed)))
          (changes nil) (wrong 0))
     (pcase state
       ('absent
-       (let* ((installed (monk-package--installed r m))
+       (let* ((installed (monk-package-run-installed-names r m))
               (there (seq-filter (lambda (n) (monk-package-name-matches-p r n installed)) names)))
          (when there
            (setq changes (plist-put changes :remove there) wrong (+ wrong (length there))))))

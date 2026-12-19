@@ -133,7 +133,9 @@ the class-init, so the manager's answer about updates is current.")
   machine     ; the `monk-machine'
   label       ; "brew", "brew cask", "apt", "emacs", "emacs vc"
   entries     ; list of (NAME . DETAIL); DETAIL is a string or nil
-  upgrader)   ; function of the machine and a name list; returns the shell command that upgrades them there
+  upgrader    ; function of the machine and a name list; returns the shell command that upgrades them there
+  (key nil)     ; `monk-updates--manager-key' of the manager; nil for the Emacs groups
+  (managed nil)) ; the names among the entries that a package set of the policy holds
 
 (defun monk-update-group-names (group)
   "Return the package names of GROUP."
@@ -142,6 +144,10 @@ the class-init, so the manager's answer about updates is current.")
 (defun monk-updates-count (groups)
   "Return how many updates GROUPS hold in all."
   (apply #'+ 0 (mapcar (lambda (g) (length (monk-update-group-entries g))) groups)))
+
+(defun monk-updates-managed-count (groups)
+  "Return how many updates of GROUPS are for packages the policy holds."
+  (apply #'+ 0 (mapcar (lambda (g) (length (monk-update-group-managed g))) groups)))
 
 (defun monk-updates-excluded-p (name)
   "Return non-nil when NAME matches one of `monk-updates-exclude'."
@@ -174,6 +180,13 @@ both changed the answer.  Zero looks on every full run."
 (defun monk-updates-forget ()
   "Make the next full run look for pending updates whatever the interval."
   (setq monk-updates--last nil))
+
+;; The agent reloads this file in place when it changes.  The groups
+;; of the last look are instances of the struct above; after a reload
+;; that added a slot, writing it to an old instance is an out-of-range
+;; error.  So a load of this file drops the look and the next full run
+;; builds new groups.
+(monk-updates-forget)
 
 (defun monk-updates-pending-p (machine name)
   "Return non-nil when the last look found NAME pending on MACHINE.
@@ -219,17 +232,22 @@ Only a full apply looks: a dry run and a partial run (a watch's drift
 run, `:only', tags) leave the context alone, so a plan from a session
 or a drift run every few seconds does not refresh archives and fetch
 repositories each time.  Within `monk-updates-interval' of the last
-look the answer is the last one, unless a package resource repaired."
+look the answer is the last one, less the packages removed since,
+unless a package resource repaired."
   (when (and (not (monk-run-dry-run run))
              (zerop (monk-run-unselected-count run)))
     (let* ((age (and monk-updates--last (float-time (time-since (car monk-updates--last)))))
            (reuse (and age (> monk-updates-interval 0) (< age monk-updates-interval)
                        (not (monk-updates--package-repaired-p nodes))))
-           (groups (if reuse
-                       (cdr monk-updates--last)
-                     (monk-updates--look run nodes))))
+           (groups (monk-updates-mark-managed
+                    (if reuse
+                        (monk-updates-prune-removed (cdr monk-updates--last) run nodes)
+                      (monk-updates--look run nodes))
+                    nodes)))
       (if reuse
-          (monk-log 'info "pending updates: the look of %s ago reused" (monk-format-duration age))
+          (progn
+            (setcdr monk-updates--last groups)
+            (monk-log 'info "pending updates: the look of %s ago reused" (monk-format-duration age)))
         (setq monk-updates--last (cons (current-time) groups)))
       (monk-run-context-put monk-run-pending-updates-key groups run)
       (monk-run-context-put 'pending-updates-count (monk-updates-count groups) run)
@@ -256,6 +274,66 @@ Its class; for brew, whether it is about casks."
   (concat (monk-resource-type resource)
           (if (and (cl-typep resource 'monk-brew-resource) (oref resource cask)) " cask" "")))
 
+(defun monk-updates--managed-names (m nodes key)
+  "Return the package names the policy's sets under manager KEY hold on M.
+Every set of NODES on M with that key, except the ones that want their
+packages absent."
+  (let (names)
+    (dolist (node nodes)
+      (let ((resource (monk-node-resource node)))
+        (when (and (equal (oref (monk-node-machine node) name) (oref m name))
+                   (cl-typep resource 'monk-package-resource)
+                   (not (eq (oref resource state) 'absent))
+                   (equal (monk-updates--manager-key resource) key))
+          (dolist (name (oref resource packages))
+            (cl-pushnew name names :test #'equal)))))
+    names))
+
+(defun monk-updates--manager-node (m nodes key)
+  "Return the first of NODES on M whose resource is a set under manager KEY."
+  (seq-find (lambda (node)
+              (let ((resource (monk-node-resource node)))
+                (and (equal (oref (monk-node-machine node) name) (oref m name))
+                     (cl-typep resource 'monk-package-resource)
+                     (equal (monk-updates--manager-key resource) key))))
+            nodes))
+
+(defun monk-updates-prune-removed (groups run nodes)
+  "Drop from GROUPS the packages no longer installed; return the groups left.
+A reused look predates whatever was removed by hand since.  The
+installed names are the ones the run's package checks read, so this
+asks no manager again.  A group on a machine RUN could not reach, or
+without a package set of NODES to ask through, stays as it was; so do
+the Emacs groups, which have no manager key."
+  (seq-filter
+   (lambda (group)
+     (let* ((m (monk-update-group-machine group))
+            (node (and (monk-update-group-key group)
+                       (not (monk-run-unreachable-p run (oref m name)))
+                       (monk-updates--manager-node m nodes (monk-update-group-key group)))))
+       (when node
+         (let* ((resource (monk-node-resource node))
+                (installed (monk-package-run-installed-names resource (monk-node-machine node))))
+           (setf (monk-update-group-entries group)
+                 (seq-filter (lambda (entry) (monk-package-name-matches-p resource (car entry) installed))
+                             (monk-update-group-entries group)))))
+       (monk-update-group-entries group)))
+   groups))
+
+(defun monk-updates-mark-managed (groups nodes)
+  "Mark in each of GROUPS the packages the policy's sets hold; return GROUPS.
+NODES are the run's.  The marks follow the policy of this run, also on
+a reused look, so an edited package set shows at the next full run
+without another look.  An Emacs group has no manager key and gets no
+marks: no set names its packages."
+  (dolist (group groups groups)
+    (setf (monk-update-group-managed group)
+          (and (monk-update-group-key group)
+               (let ((names (monk-updates--managed-names (monk-update-group-machine group) nodes
+                                                         (monk-update-group-key group))))
+                 (seq-filter (lambda (name) (member name names))
+                             (monk-update-group-names group)))))))
+
 (defun monk-updates-from-package-managers (m _run nodes)
   "Return a group per package manager a resource of NODES drove on M this run."
   (let ((seen nil) (groups nil))
@@ -273,8 +351,10 @@ Its class; for brew, whether it is about casks."
 
 (defun monk-updates-manager-group (resource m)
   "Return the pending updates of RESOURCE's manager on M as a group, nil when none.
-A probe copy of RESOURCE asks the manager; held packages and
-`monk-updates-exclude' matches are left out."
+A probe copy of RESOURCE asks the manager about everything it
+installed, not only the policy's packages; held packages and
+`monk-updates-exclude' matches are left out.  The group's `managed'
+is empty until `monk-updates-mark-managed' saw the run's nodes."
   (let* ((probe (clone resource :name (format "updates %s" (monk-updates--manager-label resource))
                        :packages nil :state 'latest))
          (held (monk-package-held-names probe m))
@@ -283,6 +363,7 @@ A probe copy of RESOURCE asks the manager; held packages and
     (and entries
          (monk-update-group-create
           :machine m :label (monk-updates--manager-label probe) :entries entries
+          :key (monk-updates--manager-key resource)
           :upgrader (lambda (machine names) (monk-updates-package-command probe machine names))))))
 
 (defun monk-updates-shell-command (program args &optional sudo environment)
@@ -537,28 +618,42 @@ On the local host that is COMMAND itself; a remote machine gets
 
 ;;;; Text
 
-(defun monk-updates-lines (groups &optional time)
+(defun monk-updates--entry-text (entry managed emphasize)
+  "Return ENTRY as text; MANAGED marks it with `*' and passes it through EMPHASIZE."
+  (let ((text (format "%s%s%s" (car entry) (if managed "*" "")
+                      (if (cdr entry) (concat " " (cdr entry)) ""))))
+    (if managed (funcall emphasize text) text)))
+
+(defun monk-updates-lines (groups &optional time emphasize)
   "Return GROUPS as text lines: a heading, then one line per group.
 TIME, when given, is when the groups were found; the heading says how
-long ago that was."
+long ago that was.  On a line the packages the policy holds come
+first, each with `*' after its name and through EMPHASIZE, a function
+from text to text (bold on a terminal); the rest follow plain."
   (if (null groups)
       (list (format "no pending updates%s"
                     (if time (format " as of %s" (format-time-string "%H:%M" time)) "")))
     (let ((machine-width (apply #'max 0 (mapcar (lambda (g) (string-width (oref (monk-update-group-machine g) name))) groups)))
-          (label-width (apply #'max 0 (mapcar (lambda (g) (string-width (monk-update-group-label g))) groups))))
-      (cons (format "%d pending update%s%s"
+          (label-width (apply #'max 0 (mapcar (lambda (g) (string-width (monk-update-group-label g))) groups)))
+          (emphasize (or emphasize #'identity)))
+      (cons (format "%d pending update%s, %s in the policy (*)%s"
                     (monk-updates-count groups) (if (= 1 (monk-updates-count groups)) "" "s")
+                    (if (zerop (monk-updates-managed-count groups)) "none" (monk-updates-managed-count groups))
                     (if time
-                        (format " as of %s (%s ago)" (format-time-string "%H:%M" time)
+                        (format ", as of %s (%s ago)" (format-time-string "%H:%M" time)
                                 (monk-format-duration (float-time (time-since time))))
                       ""))
             (mapcar (lambda (g)
-                      (format "  %s  %s  %3d  %s"
-                              (string-pad (oref (monk-update-group-machine g) name) machine-width)
-                              (string-pad (monk-update-group-label g) label-width)
-                              (length (monk-update-group-entries g))
-                              (mapconcat (lambda (e) (if (cdr e) (format "%s %s" (car e) (cdr e)) (car e)))
-                                         (monk-update-group-entries g) ", ")))
+                      (let* ((managed (monk-update-group-managed g))
+                             (managed-p (lambda (e) (member (car e) managed)))
+                             (entries (monk-update-group-entries g)))
+                        (format "  %s  %s  %3d  %s"
+                                (string-pad (oref (monk-update-group-machine g) name) machine-width)
+                                (string-pad (monk-update-group-label g) label-width)
+                                (length entries)
+                                (mapconcat (lambda (e) (monk-updates--entry-text e (funcall managed-p e) emphasize))
+                                           (append (seq-filter managed-p entries) (seq-remove managed-p entries))
+                                           ", "))))
                     groups)))))
 
 (monk-note-load 'monk-updates)

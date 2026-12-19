@@ -10446,7 +10446,9 @@ not look."
   (let* ((m (monk-test-machine)) (monk-log-level nil) (calls nil)
          (monk-updates-exclude '("\\`emacs-plus@"))
          (monk-updates-emacs nil)
-         (installed "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}"))
+         (installed (concat "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]},"
+                            "{\"name\":\"ffmpeg\",\"full_name\":\"ffmpeg\",\"aliases\":[],\"oldnames\":[]},"
+                            "{\"name\":\"node\",\"full_name\":\"node\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}")))
     (cl-letf (((symbol-function 'monk-exec)
                (lambda (_m program &rest args)
                  (let ((plain (seq-take-while #'stringp args)))
@@ -10460,7 +10462,7 @@ not look."
               ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
               ((symbol-function 'monk-network-up-p) (lambda () t))
               ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
-      (let* ((run (monk-converge m (lambda (_m) (monk-brew "set" '("jq") :classes nil)) :passes 1))
+      (let* ((run (monk-converge m (lambda (_m) (monk-brew "set" '("jq" "ffmpeg" "node") :classes nil)) :passes 1))
              (groups (monk-run-pending-updates run)))
         (should (eq 'kept (monk-test-status run "set")))
         (should (monk-run-pending-updates-checked-p run))
@@ -10468,6 +10470,7 @@ not look."
         (should (equal "brew" (monk-update-group-label (car groups))))
         (should (equal '(("ffmpeg" . "7.1 -> 7.1.1") ("node" . "23.1.0 -> 23.2.0"))
                        (monk-update-group-entries (car groups))))
+        (should (equal '("ffmpeg" "node") (monk-update-group-managed (car groups))))
         (should (= 2 (monk-run-pending-updates-count run)))
         (should (string-match-p "updates: 2" (monk-cli-summary-line run)))
         (should (equal "env HOMEBREW_NO_AUTO_UPDATE\\=1 brew upgrade ffmpeg node"
@@ -10475,9 +10478,34 @@ not look."
         ;; one question per manager, whatever the number of resources
         (should (= 1 (seq-count (lambda (c) (equal c '("brew" "outdated" "--verbose" "--formula"))) calls)))
         (let ((lines (monk-updates-lines groups)))
-          (should (string-match-p "\\`2 pending updates\\'" (car lines)))
-          (should (equal "  testbox  brew    2  ffmpeg 7.1 -> 7.1.1, node 23.1.0 -> 23.2.0" (cadr lines))))
+          (should (equal "2 pending updates, 2 in the policy (*)" (car lines)))
+          (should (equal "  testbox  brew    2  ffmpeg* 7.1 -> 7.1.1, node* 23.1.0 -> 23.2.0" (cadr lines))))
         (should (equal '("no pending updates") (monk-updates-lines nil))))
+      ;; the list is the manager's, over everything installed; the
+      ;; policy's packages are marked, first on the line and through
+      ;; the emphasis; a set that wants its packages absent marks none
+      (setq calls nil)
+      (let* ((run (monk-converge m (lambda (_m)
+                                     (monk-brew "set" '("jq" "node") :classes nil)
+                                     (monk-brew "gone" '("ffmpeg") :state 'absent :classes nil))
+                                :passes 1))
+             (groups (monk-run-pending-updates run)))
+        (should (equal '(("ffmpeg" . "7.1 -> 7.1.1") ("node" . "23.1.0 -> 23.2.0"))
+                       (monk-update-group-entries (car groups))))
+        (should (equal '("node") (monk-update-group-managed (car groups))))
+        (should (= 2 (monk-run-pending-updates-count run)))
+        (let ((lines (monk-updates-lines groups nil (lambda (text) (concat "<" text ">")))))
+          (should (equal "2 pending updates, 1 in the policy (*)" (car lines)))
+          (should (equal "  testbox  brew    2  <node* 23.1.0 -> 23.2.0>, ffmpeg 7.1 -> 7.1.1" (cadr lines))))
+        (should (equal "env HOMEBREW_NO_AUTO_UPDATE\\=1 brew upgrade ffmpeg node"
+                       (monk-updates-upgrade-command (car groups)))))
+      ;; no set at all: the manager's list, nothing marked
+      (setq calls nil)
+      (let* ((run (monk-converge m (lambda (_m) (monk-brew "gone" '("jq") :state 'absent :classes nil)) :passes 1))
+             (groups (monk-run-pending-updates run)))
+        (should (= 2 (monk-run-pending-updates-count run)))
+        (should-not (monk-update-group-managed (car groups)))
+        (should (equal "2 pending updates, none in the policy (*)" (car (monk-updates-lines groups)))))
       ;; a dry run does not look
       (setq calls nil)
       (let ((run (monk-converge m (lambda (_m) (monk-brew "set" '("jq") :classes nil)) :passes 1 :dry-run t)))
@@ -10494,6 +10522,34 @@ not look."
         (should-not (monk-run-pending-updates-checked-p run))
         (should-not (seq-find (lambda (c) (equal (cadr c) "outdated")) calls))))))
 
+(ert-deftest monk-test-updates-reload-drops-the-look-and-the-snapshot ()
+  "A load of monk-updates.el drops the last look, and the agent's reload
+drops its snapshot when monk-updates was among the stale files: both
+hold group structs of the old definition, and a slot added since is
+out of range on them.  The run after the reload looks anew."
+  (require 'monk-agent)
+  (let ((old-shape (record 'monk-update-group (monk-test-machine) "brew" '(("jq" . "1 -> 2")) #'ignore)))
+    ;; the shape before `key' and `managed': marking it is the live error
+    (should-error (monk-updates-mark-managed (list old-shape) nil) :type 'args-out-of-range)
+    (let ((monk-updates--last (cons (current-time) (list old-shape))))
+      (load (locate-library "monk-updates.el") nil t)
+      (should-not monk-updates--last))
+    (let ((monk-agent--updates (cons (current-time) (list old-shape)))
+          (monk-agent-policy-file nil)
+          (monk-agent-source-watch nil)
+          (monk-agent--server t)
+          (monk-log-level nil))
+      (cl-letf (((symbol-function 'monk-stale-libraries) (lambda () '((monk-updates . 3))))
+                ((symbol-function 'monk-reload) (lambda (&rest _) nil))
+                ((symbol-function 'monk-agent--load-new-libraries) (lambda () nil)))
+        (should (string-match-p "reloaded monk-updates" (monk-agent--reload-if-stale)))
+        (should-not monk-agent--updates)
+        ;; another file: the snapshot stays
+        (setq monk-agent--updates (cons (current-time) nil))
+        (cl-letf (((symbol-function 'monk-stale-libraries) (lambda () '((monk-sync . 3)))))
+          (monk-agent--reload-if-stale)
+          (should monk-agent--updates))))))
+
 (ert-deftest monk-test-updates-look-reused-within-the-interval ()
   "Within `monk-updates-interval' a full run reuses the last look: the
 managers are not asked, the run still carries the groups.  A run that
@@ -10503,7 +10559,8 @@ repaired a package resource looks again, and so does the run after
          (monk-updates-emacs nil)
          (monk-updates-interval 86400)
          (monk-updates--last nil)
-         (installed "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}")
+         (installed (concat "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]},"
+                            "{\"name\":\"node\",\"full_name\":\"node\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}"))
          (outdated (lambda () (seq-count (lambda (c) (equal c '("brew" "outdated" "--verbose" "--formula"))) calls))))
     (cl-letf (((symbol-function 'monk-exec)
                (lambda (_m program &rest args)
@@ -10517,7 +10574,7 @@ repaired a package resource looks again, and so does the run after
               ((symbol-function 'monk-network-connect-p) (lambda (&rest _) t))
               ((symbol-function 'monk-network-up-p) (lambda () t))
               ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
-      (let ((policy (lambda (_m) (monk-brew "set" '("jq") :classes nil))))
+      (let ((policy (lambda (_m) (monk-brew "set" '("jq" "node") :classes nil))))
         ;; the first full run looks
         (let ((run (monk-converge m policy :passes 1)))
           (should (= 1 (monk-run-pending-updates-count run)))
@@ -10526,9 +10583,26 @@ repaired a package resource looks again, and so does the run after
         (let ((run (monk-converge m policy :passes 1)))
           (should (monk-run-pending-updates-checked-p run))
           (should (= 1 (monk-run-pending-updates-count run)))
+          (should (equal '("node") (monk-update-group-managed (car (monk-run-pending-updates run)))))
           (should (= 1 (funcall outdated))))
+        ;; an edited set: the reused answer, the marks of the policy as it is now
+        (let ((run (monk-converge m (lambda (_m) (monk-brew "set" '("jq") :classes nil)) :passes 1)))
+          (should (= 1 (monk-run-pending-updates-count run)))
+          (should-not (monk-update-group-managed (car (monk-run-pending-updates run))))
+          (should (= 1 (funcall outdated))))
+        ;; node removed by hand since the look: the reused answer loses
+        ;; it from the installed names the set's check read, no question
+        (let ((kept installed))
+          (setq installed "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}")
+          (let ((run (monk-converge m (lambda (_m) (monk-brew "set" '("jq") :classes nil)) :passes 1)))
+            (should (monk-run-pending-updates-checked-p run))
+            (should (= 0 (monk-run-pending-updates-count run)))
+            (should-not (monk-run-pending-updates run))
+            (should-not (cdr monk-updates--last))
+            (should (= 1 (funcall outdated))))
+          (setq installed kept))
         ;; a package resource that repaired: a fresh look
-        (let ((run (monk-converge m (lambda (_m) (monk-brew "more" '("jq" "rg") :classes nil)) :passes 1)))
+        (let ((run (monk-converge m (lambda (_m) (monk-brew "more" '("jq" "node" "rg") :classes nil)) :passes 1)))
           (should (eq 'repaired (monk-test-status run "more")))
           (should (= 2 (funcall outdated))))
         ;; forgotten: a fresh look
@@ -10549,7 +10623,9 @@ deferred one carries behind, ahead and the dirty files."
            (monk-status-file (concat dir "status.json"))
            (monk-updates-exclude nil)
            (monk-updates-emacs nil)
-           (installed "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}"))
+           (installed (concat "{\"formulae\":[{\"name\":\"jq\",\"full_name\":\"jq\",\"aliases\":[],\"oldnames\":[]},"
+                            "{\"name\":\"ffmpeg\",\"full_name\":\"ffmpeg\",\"aliases\":[],\"oldnames\":[]},"
+                            "{\"name\":\"node\",\"full_name\":\"node\",\"aliases\":[],\"oldnames\":[]}],\"casks\":[]}")))
       (cl-letf (((symbol-function 'monk-exec)
                  (lambda (_m program &rest args)
                    (pcase (cons program (seq-take-while #'stringp args))
@@ -10562,7 +10638,7 @@ deferred one carries behind, ahead and the dirty files."
                 ((symbol-function 'monk-network-up-p) (lambda () t))
                 ((symbol-function 'monk-network-resolve-p) (lambda (_host) t)))
         ;; the hook path: a real converge writes the file
-        (monk-converge m (lambda (_m) (monk-brew "set" '("jq") :classes nil)) :passes 1)
+        (monk-converge m (lambda (_m) (monk-brew "set" '("jq" "ffmpeg" "node") :classes nil)) :passes 1)
         (should (file-exists-p monk-status-file))
         (should (= #o600 (file-modes monk-status-file)))
         (should-not (file-exists-p (concat monk-status-file ".tmp")))
@@ -10573,7 +10649,7 @@ deferred one carries behind, ahead and the dirty files."
           (should (= 0 (alist-get 'failed status)))
           (should (= 2 (alist-get 'updates_count status)))
           (should (eq t (alist-get 'updates_checked status)))
-          (should (equal '((machine . "testbox") (label . "brew") (names "ffmpeg" "node"))
+          (should (equal '((machine . "testbox") (label . "brew") (names "ffmpeg" "node") (managed "ffmpeg" "node"))
                          (car (alist-get 'updates status))))
           (should (null (alist-get 'checkouts status))))
         ;; a dry run does not touch it
@@ -10844,7 +10920,7 @@ on the terminal, records an event per group, and converges after."
         (monk-agent--serve-queued-key-actions)
         (should-not monk-agent--queued-key-actions)
         (should (= 2 (length printed)))
-        (should (string-match-p "2 pending updates as of" (cadr printed)))
+        (should (string-match-p "2 pending updates, none in the policy (\\*), as of" (cadr printed)))
         (should (string-match-p "testbox  brew    2  ffmpeg 7.1 -> 7.1.1, node" (car printed)))
         (setq printed nil)
         (monk-agent--key-updates)

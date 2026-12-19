@@ -559,7 +559,8 @@ the agent, ? prints the list.  Off a terminal nothing is read."
 
 (defun monk-agent--updates-now ()
   "Print the pending package updates the last converge found."
-  (dolist (line (monk-updates-lines (cdr monk-agent--updates) (car monk-agent--updates)))
+  (dolist (line (monk-updates-lines (cdr monk-agent--updates) (car monk-agent--updates)
+                                    (lambda (text) (monk-cli--color "1" text))))
     (monk-cli-print-line (format "%s %s" (monk-cli--color "1" "monk-agent") line))))
 
 (defun monk-agent--key-updates ()
@@ -859,6 +860,11 @@ line, or nil when nothing was stale."
                                                                   monk-reload-last-failures ", "))
                         notes))
               (setq monk-agent--reload-failed nil)
+              ;; the snapshot holds group structs of the old
+              ;; monk-updates; the load dropped its own look, and the
+              ;; run that follows this reload takes a new one
+              (when (assq 'monk-updates stale)
+                (setq monk-agent--updates nil))
               (push (format "reloaded %s" (mapconcat (lambda (c) (symbol-name (car c))) stale ", ")) notes)))
         (error
          (setq monk-agent--reload-failed t)
