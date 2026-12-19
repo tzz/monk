@@ -423,6 +423,32 @@ submodule note added."
 (defconst monk-git-default-branch-label "the remote's default branch"
   "What a plan calls the branch of a clone that names none.")
 
+(defcustom monk-git-remote-timeout 60
+  "Seconds a `ls-remote' of a checkout's check may take.
+One round trip that answers in a second; a forge that stalls held a
+run for five minutes per checkout before this bound, and the next run
+asks again anyway.  The fetch of a repair keeps `monk-exec-timeout'."
+  :type 'natnum :group 'monk)
+
+(defun monk--git-ls-remote-command (full arguments)
+  "Return the `ls-remote' command for the checkout at FULL, for `monk-exec'.
+ARGUMENTS follow `ls-remote'.  Bounded by `monk-git-remote-timeout'."
+  (append (list vc-git-program) arguments
+          (list :directory (monk-machine-local-path full)
+                :timeout monk-git-remote-timeout)))
+
+(defun monk--git-ls-remote-output (machine full arguments)
+  "Run the `ls-remote' of the checkout at FULL on MACHINE; return its output.
+ARGUMENTS as for `monk--git-ls-remote-command'.  Signal
+`monk-exec-error' on failure, a stall past the bound included."
+  (let* ((command (monk--git-ls-remote-command full arguments))
+         (exec (apply #'monk-exec machine (car command) (cdr command))))
+    (unless (monk-exec-ok-p exec)
+      (signal 'monk-exec-error
+              (list (oref machine name) (monk-exec-command exec) (monk-exec-exit-code exec)
+                    (string-trim (monk-exec-output exec)))))
+    (string-trim (monk-exec-output exec))))
+
 (cl-defmethod monk-check ((r monk-git-resource) (m monk-machine))
   (let ((full (monk-machine-path m (oref r name) (oref r sudo))))
     (cond
@@ -441,7 +467,9 @@ submodule note added."
                          (monk--git r m "rev-parse" "HEAD")
                          (and (oref r update)
                               (monk--git-remote-state
-                               r (apply #'monk--git r m (monk--git-ls-remote-arguments r)))))))))
+                               r (monk--git-ls-remote-output
+                                  m (monk-machine-path m (oref r name) (oref r sudo))
+                                  (monk--git-ls-remote-arguments r)))))))))
 
 (cl-defmethod monk-repair ((r monk-git-resource) (m monk-machine) changes)
   (let ((full (monk-machine-path m (oref r name) (oref r sudo)))
@@ -513,8 +541,7 @@ not a checkout."
   "The `ls-remote' for R on M when the checkout exists and has :update."
   (pcase-let ((`(,full ,_branch . ,cloned) (monk--git-local-state r m)))
     (and cloned (oref r update)
-         (append (list vc-git-program) (monk--git-ls-remote-arguments r)
-                 (list :directory (monk-machine-local-path full))))))
+         (monk--git-ls-remote-command full (monk--git-ls-remote-arguments r)))))
 
 (cl-defmethod monk-check-finish ((r monk-git-resource) (m monk-machine) exec)
   "Changes of R on M from EXEC, its `ls-remote'.

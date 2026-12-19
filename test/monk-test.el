@@ -10046,7 +10046,12 @@ read from the pid file over TRAMP and reached through nc or socat."
               (monk-agent--run-origin "poke from test"))
           (monk-agent--full-converge #'ignore t)
           (should-not converges)
-          (should (equal "poke from test" monk-agent--converge-again)))
+          (should (equal "poke from test" monk-agent--converge-again))
+          ;; a second asker meanwhile joins the first, once
+          (let ((monk-agent--run-origin "source edit"))
+            (monk-agent--full-converge #'ignore t)
+            (monk-agent--full-converge #'ignore t))
+          (should (equal "poke from test + source edit" monk-agent--converge-again)))
         (monk-agent--watch-run-done 'drift nil)
         (should-not converges)
         ;; served with the asker's origin, not the ending run's
@@ -10054,7 +10059,7 @@ read from the pid file over TRAMP and reached through nc or socat."
           (cl-letf (((symbol-function 'monk-agent--full-converge-1)
                      (lambda (_policy timed) (push (cons timed monk-agent--run-origin) origins))))
             (monk-agent--watch-run-done 'run nil))
-          (should (equal '((t . "poke from test")) origins)))
+          (should (equal '((t . "poke from test + source edit")) origins)))
         (should-not monk-agent--converge-again)))))
 
 (ert-deftest monk-test-agent-poke-over-the-socket ()
