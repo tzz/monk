@@ -425,7 +425,9 @@ leave a checkout alone that needs no network at all."
          (remote-head (and (cddr state) (oref r update)
                            (pcase-let ((`(,remote . ,remote-branch) (monk-checkout--upstream r m branch)))
                              (monk--git-remote-head
-                              (monk--git r m "ls-remote" remote (format "refs/heads/%s" remote-branch))
+                              (monk--git-ls-remote-output
+                               m (car state)
+                               (list "ls-remote" remote (format "refs/heads/%s" remote-branch)))
                               remote-branch)))))
     (monk-checkout--changes r m state remote-head)))
 
@@ -436,8 +438,8 @@ tree alone."
   (pcase-let ((`(,full ,branch . ,cloned) (monk--git-local-state r m)))
     (and cloned (oref r update) (not (oref r received))
          (pcase-let ((`(,remote . ,remote-branch) (monk-checkout--upstream r m branch)))
-           (list vc-git-program "ls-remote" remote (format "refs/heads/%s" remote-branch)
-                 :directory (monk-machine-local-path full))))))
+           (monk--git-ls-remote-command
+            full (list "ls-remote" remote (format "refs/heads/%s" remote-branch)))))))
 
 (cl-defmethod monk-check-finish ((r monk-checkout-resource) (m monk-machine) exec)
   "Changes of R on M from EXEC, its `ls-remote'."

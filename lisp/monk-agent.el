@@ -1040,7 +1040,7 @@ A signal or edit meanwhile is queued, not nested.")
 
 (defvar monk-agent--converge-again nil
   "Non-nil when a converge was asked for during one; it runs after.
-The asker's origin string when it had one, else t.")
+The askers' origins joined with ` + ' when they had one, else t.")
 
 (defvar monk-agent--respond-to)
 (defvar monk-agent--machine)
@@ -1072,7 +1072,15 @@ runs is remembered and served right after."
   (if (monk-agent--run-in-progress-p)
       ;; also when a socket plan or run is on: `monk--current-run' is
       ;; set for the whole of any run, and timers fire inside monk-exec
-      (setq monk-agent--converge-again (or monk-agent--run-origin t))
+      ;; every asker is named on the one run that serves them all
+      (setq monk-agent--converge-again
+            (let ((earlier (and (stringp monk-agent--converge-again) monk-agent--converge-again))
+                  (asker monk-agent--run-origin))
+              (cond ((and earlier asker (not (string-match-p (regexp-quote asker) earlier)))
+                     (concat earlier " + " asker))
+                    (earlier earlier)
+                    (asker asker)
+                    (t t))))
     (let ((monk-agent--converging t))
       (monk-agent--full-converge-1 policy timed))
     (monk-agent--serve-after-run)))
