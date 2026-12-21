@@ -8383,6 +8383,51 @@ brew set alike: neither runs a command, each member gets the reason."
           (should (eq 'changed (monk-agent-update-policy-repo)))
           (should (equal (monk--git-in upstream "rev-parse" "HEAD") monk-agent--policy-revision)))))))
 
+(ert-deftest monk-test-agent-policy-repo-submodule ()
+  "A policy kept as a submodule: the agent pulls the superproject, then
+updates the submodule to the commit it pins; the revision it reports
+is the submodule's, and `changed' follows the policy, not the repo."
+  (require 'monk-agent)
+  (monk-test-with-tmpdir dir
+    (let* ((monk-log-level nil)
+           (policy (concat dir "policy/"))
+           (super (concat dir "super/"))
+           (clone (concat dir "clone"))
+           (git (lambda (where &rest args)
+                  (apply #'monk-test-git where "-c" "protocol.file.allow=always" args))))
+      (make-directory policy)
+      (funcall git policy "init" "-q" "-b" "main")
+      (funcall git policy "commit" "-q" "--allow-empty" "-m" "policy one")
+      (make-directory super)
+      (funcall git super "init" "-q" "-b" "main")
+      (funcall git super "submodule" "add" "-q" policy "emacs/monastery")
+      (funcall git super "commit" "-q" "-m" "super one")
+      (funcall git dir "clone" "-q" "--recurse-submodules" super clone)
+      ;; a newer git refuses file:// for a submodule fetch unless told
+      (funcall git clone "config" "protocol.file.allow" "always")
+      (funcall git (concat clone "/emacs/monastery") "config" "protocol.file.allow" "always")
+      (let ((monk-agent-policy-repo clone)
+            (monk-agent-policy-submodule "emacs/monastery")
+            (monk-agent--machine nil))
+        (should (equal (concat clone "/emacs/monastery") (monk-agent-policy-checkout)))
+        (should (eq 'same (monk-agent-update-policy-repo)))
+        (should (equal (monk-test-git policy "rev-parse" "HEAD") monk-agent--policy-revision))
+        ;; the superproject moves, the policy does not: same
+        (with-temp-file (concat super "other") (insert "x"))
+        (funcall git super "add" "other")
+        (funcall git super "commit" "-q" "-m" "super two")
+        (should (eq 'same (monk-agent-update-policy-repo)))
+        ;; the policy moves and the superproject pins it: changed, and the
+        ;; checkout on disk is at that commit
+        (funcall git policy "commit" "-q" "--allow-empty" "-m" "policy two")
+        (funcall git (concat super "emacs/monastery") "pull" "-q" "--ff-only" "origin" "main")
+        (funcall git super "add" "emacs/monastery")
+        (funcall git super "commit" "-q" "-m" "super three")
+        (should (eq 'changed (monk-agent-update-policy-repo)))
+        (should (equal (monk-test-git policy "rev-parse" "HEAD") monk-agent--policy-revision))
+        (should (equal (monk-test-git policy "rev-parse" "HEAD")
+                       (monk-test-git (concat clone "/emacs/monastery") "rev-parse" "HEAD")))))))
+
 (ert-deftest monk-test-agent-only-if-changed-skips ()
   "A timed converge runs only after the policy repo moved when asked."
   (require 'monk-agent)
@@ -10062,6 +10107,37 @@ read from the pid file over TRAMP and reached through nc or socat."
           (should (equal '((t . "poke from test + source edit")) origins)))
         (should-not monk-agent--converge-again)))))
 
+(ert-deftest monk-test-agent-refuses-a-second-agent ()
+  "A second agent on one state directory refuses to start and names the
+first: it would have taken the socket and the pid file from it.  A
+pid file whose pid is not an Emacs (a number reused after a reboot)
+is stale and removed; the agent's own pid is not another agent."
+  (require 'monk-agent)
+  (monk-test-with-tmpdir dir
+    (let ((process-environment (cons (concat monk-home-environment-variable "=" dir) process-environment))
+          (monk-log-level nil)
+          (write (lambda (pid)
+                   (with-temp-file (concat dir "agent.pid")
+                     (insert (monk-event-line `((pid . ,pid) (socket . ,(concat dir "agent.sock"))
+                                                (build . "x.1") (started . "t0"))))))))
+      ;; no file: nothing to refuse
+      (should-not (monk-agent--refuse-second-agent))
+      ;; a live Emacs of another pid: refused, the message names it
+      (funcall write 4242)
+      (cl-letf (((symbol-function 'process-attributes)
+                 (lambda (pid) (and (= pid 4242) '((comm . "Emacs") (args . "Emacs --batch -f monk-agent-main"))))))
+        (let ((err (should-error (monk-agent--refuse-second-agent) :type 'monk-agent-error)))
+          (should (string-match-p "pid 4242, build x.1, started t0" (cadr err)))
+          (should (string-match-p "monk-connect" (cadr err)))))
+      ;; the same pid, another program: stale, removed, not refused
+      (cl-letf (((symbol-function 'process-attributes)
+                 (lambda (pid) (and (= pid 4242) '((comm . "WindowServer") (args . "WindowServer"))))))
+        (should-not (monk-agent--refuse-second-agent))
+        (should-not (file-exists-p (concat dir "agent.pid"))))
+      ;; our own pid: not another agent
+      (funcall write (emacs-pid))
+      (should-not (monk-agent--refuse-second-agent)))))
+
 (ert-deftest monk-test-agent-poke-over-the-socket ()
   "`monk-agent-poke' sends `converge' to the pid file's socket; the agent
 answers, closes the one-shot connection, and runs the timed path.
@@ -11106,6 +11182,92 @@ checkout of the project it tests."
           (source (seq-find (lambda (l) (string-prefix-p "source-dirs " l)) lines)))
       (should (member example (split-string (substring policy 12) ",")))
       (should (member (file-truename example) (split-string (substring source 12) ","))))))
+
+(ert-deftest monk-test-rulebook-agent-pulls-the-monastery-checkout ()
+  "`rulebook-agent-prepare' names the checkout that holds the monastery as
+the agent's policy repo: the superproject and the submodule path when
+the monastery is a submodule, the work tree alone when it is a plain
+clone, nothing when it is not under git.  A repo the user set stays."
+  (skip-unless (monk-test--rulebook-directory))
+  (monk-test-with-tmpdir dir
+    (let* ((example (expand-file-name "../monastery.example/" (monk-test--rulebook-directory)))
+           (policy (concat dir "policy/"))
+           (super (concat dir "super/"))
+           (clone (concat dir "clone"))
+           (plain (concat dir "plain"))
+           (copy (concat dir "copy/"))
+           (git (lambda (where &rest args)
+                  (apply #'monk-test-git where "-c" "protocol.file.allow=always" args)))
+           (form "(progn (rulebook-agent-prepare) (princ (format \"repo %s\\nsubmodule %s\\n\" monk-agent-policy-repo monk-agent-policy-submodule)))")
+           (line (lambda (result prefix)
+                   (let ((l (seq-find (lambda (l) (string-prefix-p prefix l)) (split-string (cdr result) "\n" t))))
+                     (and l (substring l (length prefix)))))))
+      (copy-directory example policy nil t t)
+      (funcall git policy "init" "-q" "-b" "main")
+      (funcall git policy "add" "-A")
+      (funcall git policy "commit" "-q" "-m" "policy")
+      (make-directory super)
+      (funcall git super "init" "-q" "-b" "main")
+      (funcall git super "submodule" "add" "-q" policy "emacs/monastery")
+      (funcall git super "commit" "-q" "-m" "super")
+      (funcall git dir "clone" "-q" "--recurse-submodules" super clone)
+      ;; a submodule: the superproject is pulled, the path is the submodule's
+      (let ((result (monk-test--rulebook-child (concat clone "/emacs/monastery") form)))
+        (should (= 0 (car result)))
+        (should (equal (file-truename clone) (file-truename (funcall line result "repo "))))
+        (should (equal "emacs/monastery" (funcall line result "submodule "))))
+      ;; a plain clone: its own work tree, no submodule
+      (funcall git dir "clone" "-q" policy plain)
+      (let ((result (monk-test--rulebook-child plain form)))
+        (should (= 0 (car result)))
+        (should (equal (file-truename plain) (file-truename (funcall line result "repo "))))
+        (should (equal "nil" (funcall line result "submodule "))))
+      ;; a copy outside git, as rsync leaves one: no repo
+      (copy-directory example copy nil t t)
+      (let ((result (monk-test--rulebook-child copy form)))
+        (should (= 0 (car result)))
+        (should (equal "nil" (funcall line result "repo "))))
+      ;; the user's own setting wins
+      (let ((result (monk-test--rulebook-child
+                     plain (concat "(progn (setq monk-agent-policy-repo \"/elsewhere\") " (substring form 7)))))
+        (should (= 0 (car result)))
+        (should (equal "/elsewhere" (funcall line result "repo ")))))))
+
+(ert-deftest monk-test-rulebook-agent-syncs-only-from-the-pusher ()
+  "`monastery-sync-pusher-guard' decides where `rulebook-agent' syncs from:
+the guard's machine gets the user policy and the sync, another the
+user policy alone with a line that says so; no guard syncs from
+everywhere.  The classes come from the inventory when no facts were
+gathered yet."
+  (skip-unless (monk-test--rulebook-directory))
+  (let* ((example (expand-file-name "../monastery.example/" (monk-test--rulebook-directory)))
+         (form (concat
+                "(progn"
+                " (rulebook-load-rule 'sync)"
+                " (require 'monk-agent)"
+                " (defvar monk-test--policy nil)"
+                ;; monk-agent before the stub: `rulebook-agent-prepare' requires
+                ;; it, and a load after the stub would put the real loop back
+                " (cl-letf (((symbol-function 'monk-agent-main) (lambda (policy) (setq monk-test--policy policy)))"
+                "           ((symbol-function 'rulebook-self) (lambda () (car (monk-inventory-select \"%s\"))))"
+                "           ((symbol-function 'rulebook-sync--agent-destinations) (lambda () '((\"work\" . \"box\")))))"
+                "   (setq monastery-sync-pusher-guard '%s)"
+                "   (rulebook-agent)"
+                "   (princ (format \"policy %%s\\n\" (if (eq monk-test--policy #'rulebook-policy/user) 'user 'agent)))))"))
+         (run (lambda (host guard)
+                (let ((result (monk-test--rulebook-child example (format form host guard))))
+                  (should (= 0 (car result)))
+                  (cdr result)))))
+    ;; the laptop is development: the sync runs from it
+    (let ((out (funcall run "laptop" "(class development)")))
+      (should (string-match-p "policy agent" out))
+      (should (string-match-p "local policy, then sync to work (box)" out)))
+    ;; the box is not: the user policy alone, and the line says why
+    (let ((out (funcall run "box" "(class development)")))
+      (should (string-match-p "policy user" out))
+      (should (string-match-p "local policy only, this machine does not sync (monastery-sync-pusher-guard)" out)))
+    ;; no guard: everywhere
+    (should (string-match-p "policy agent" (funcall run "box" "nil")))))
 
 (ert-deftest monk-test-rulebook-monastery-rules-and-files-win ()
   "A monastery's rules/NAME.el replaces the shipped rule of that name, a

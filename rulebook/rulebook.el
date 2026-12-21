@@ -102,6 +102,8 @@
 (defvar monk-ui-query-history)
 (defvar monk-agent-policy-file)
 (defvar monk-agent-policy-directories)
+(defvar monk-agent-policy-repo)
+(defvar monk-agent-policy-submodule)
 (defvar monk-agent-emacs)
 (defvar monk-agent-load-path)
 (defvar monk-agent-full-interval)
@@ -529,14 +531,37 @@ policy compiles to on this host."
     (unless (cl-every #'monk-run-ok-p runs)
       (kill-emacs 1))))
 
+(defun rulebook-monastery-checkout ()
+  "Return (REPO . SUBMODULE) for the git checkout that holds the monastery, or nil.
+REPO is the work tree to pull: the superproject when the monastery is
+a submodule, else the monastery's own.  SUBMODULE is then the
+monastery's path inside REPO, else nil.  Nil when the monastery is
+not inside a git work tree (a copy that arrived by rsync, say)."
+  (condition-case nil
+      (let* ((directory (rulebook-monastery-directory))
+             (toplevel (monk--git-in directory "rev-parse" "--show-toplevel"))
+             (super (monk--git-in directory "rev-parse" "--show-superproject-working-tree")))
+        (cond ((string-empty-p toplevel) nil)
+              ((string-empty-p super) (cons toplevel nil))
+              (t (cons super (directory-file-name (file-relative-name toplevel super))))))
+    (error nil)))
+
 (defun rulebook-agent-prepare ()
-  "Load the agent library and tell it the monastery is policy-side.
+  "Load the agent library and tell it where the monastery is.
 Every batch entry that starts the agent calls this first: the
 monastery loaded before the agent library did, so the directory could
 not be registered then, and an agent that does not watch it would
-run stale data after an edit there."
+run stale data after an edit there.  The checkout that holds the
+monastery becomes `monk-agent-policy-repo', pulled before each full
+converge, so a run never applies a policy its own repos rule is about
+to replace; a repo the user named already stays."
   (require 'monk-agent)
-  (add-to-list 'monk-agent-policy-directories (rulebook-monastery-directory)))
+  (add-to-list 'monk-agent-policy-directories (rulebook-monastery-directory))
+  (unless monk-agent-policy-repo
+    (pcase (rulebook-monastery-checkout)
+      (`(,repo . ,submodule)
+       (setq monk-agent-policy-repo repo
+             monk-agent-policy-submodule submodule)))))
 
 (defun rulebook-local-agent ()
   "Batch entry point: loop forever with the local user policy only.
@@ -549,11 +574,13 @@ autopilot, converges in full every hour; `C-c' stops.
   (monk-agent-main #'rulebook-policy/user))
 
 (defun rulebook-enroll-batch ()
-  "Batch entry point on a machine fed by push: install its agent.
+  "Batch entry point: install this machine's agent as a job.
 Converges `rulebook-policy/local-agent' for this machine under the
 Emacs that runs this, with Monk's own directory as the load path, and
 exits non-zero when that failed.  The sync rule of the machine that
-pushes runs it over ssh once, when no agent answers here."
+pushes runs it over ssh once on a destination, when no agent answers
+there; a Makefile target runs it by hand on any machine (a launchd
+job on a Mac, systemd user units elsewhere)."
   (require 'monk-agent)
   ;; the inventory's machine for this host, not a bare local one: the
   ;; state directory and the classes come from the inventory

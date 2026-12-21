@@ -131,6 +131,14 @@ converge.  When the checkout did not move and
 the drift watch still runs.  Ansible's `ansible-pull -o'."
   :type '(choice (const nil) directory))
 
+(defcustom monk-agent-policy-submodule nil
+  "Path in `monk-agent-policy-repo' of the submodule holding the policy, or nil.
+A policy kept as a submodule cannot be pulled where it is (a
+submodule checks out a commit, not a branch): the agent pulls the
+repo and then updates this submodule to the commit the repo pins.
+The revision the agent reports and compares is the submodule's."
+  :type '(choice (const nil) string))
+
 (defcustom monk-agent-only-if-changed nil
   "When non-nil, a timed full converge runs only after the policy repo moved.
 The first converge on start always runs.  See `monk-agent-policy-repo'."
@@ -1017,24 +1025,52 @@ the socket takes effect at the next run with no restart."
   "Return a random delay in [0, `monk-agent-splay'] seconds, or 0."
   (if (> monk-agent-splay 0) (random (1+ monk-agent-splay)) 0))
 
-(defun monk-agent-policy-revision ()
-  "Return the HEAD revision of `monk-agent-policy-repo', or nil without one."
+(defun monk-agent-policy-checkout ()
+  "Return the directory whose HEAD is the policy's revision, or nil.
+The submodule under `monk-agent-policy-repo' when
+`monk-agent-policy-submodule' names one, else the repo itself."
   (and monk-agent-policy-repo
-       (file-directory-p monk-agent-policy-repo)
-       (condition-case err
-           (monk--git-in monk-agent-policy-repo "rev-parse" "HEAD")
-         (error (monk-log 'warn "policy repo: %s" (error-message-string err)) nil))))
+       (if monk-agent-policy-submodule
+           (expand-file-name monk-agent-policy-submodule monk-agent-policy-repo)
+         monk-agent-policy-repo)))
+
+(defun monk-agent-policy-revision ()
+  "Return the HEAD revision of the policy's checkout, or nil without one.
+See `monk-agent-policy-checkout'."
+  (let ((checkout (monk-agent-policy-checkout)))
+    (and checkout
+         (file-directory-p checkout)
+         (condition-case err
+             (monk--git-in checkout "rev-parse" "HEAD")
+           (error (monk-log 'warn "policy repo: %s" (error-message-string err)) nil)))))
+
+(defun monk-agent--policy-repo-git (&rest arguments)
+  "Run git ARGUMENTS in `monk-agent-policy-repo' under `monk-git-remote-timeout'.
+Signal `monk-exec-error' on failure, a stall past the bound included:
+a forge that does not answer must not hold the converge."
+  (let ((exec (apply #'monk-exec (or monk-agent--machine (monk-local-machine)) vc-git-program
+                     (append arguments (list :directory monk-agent-policy-repo
+                                             :timeout monk-git-remote-timeout)))))
+    (unless (monk-exec-ok-p exec)
+      (signal 'monk-exec-error
+              (list monk-agent-policy-repo (monk-exec-command exec) (monk-exec-exit-code exec)
+                    (string-trim (monk-exec-output exec)))))
+    exec))
 
 (defun monk-agent-update-policy-repo ()
-  "Fetch and fast-forward `monk-agent-policy-repo'.
-Return `changed' when HEAD moved, `same' when it did not, and nil
-when there is no repo or the update failed.  A failed fetch is
-logged; the converge then runs with the policy already on disk."
+  "Fast-forward `monk-agent-policy-repo', then `monk-agent-policy-submodule' in it.
+Return `changed' when the policy's revision moved, `same' when it
+did not, and nil when there is no repo or the update failed.  A
+failed pull is logged; the converge then runs with the policy already
+on disk."
   (when monk-agent-policy-repo
     (let ((before (monk-agent-policy-revision)))
       (condition-case err
           (progn
-            (monk--git-in monk-agent-policy-repo "pull" "--ff-only" "--quiet")
+            (monk-agent--policy-repo-git "pull" "--ff-only" "--quiet")
+            (when monk-agent-policy-submodule
+              (monk-agent--policy-repo-git "submodule" "update" "--init" "--quiet"
+                                           "--" monk-agent-policy-submodule))
             (let ((after (monk-agent-policy-revision)))
               (setq monk-agent--policy-revision after)
               (if (equal before after) 'same 'changed)))
@@ -1207,6 +1243,7 @@ is already recorded."
                        (monk-agent--empty-inventory-directory-p))
                    (monk-agent--settle-unknown-host (monk-local-machine))
                  (monk-local-machine)))))
+    (monk-agent--refuse-second-agent)
     (setq monk-agent--probation (monk-agent-probation-p m))
     (when monk-agent--probation (setq monk-watch-mode 'assisted))
     ;; The policy file is what defined the policy, unless told otherwise;
@@ -1567,18 +1604,40 @@ fresh; otherwise it fails at once instead of prompting."
                                (build . ,monk-build)
                                (started . ,(monk-event--time)))))))
 
+(defun monk-agent--pid-is-an-emacs-p (pid)
+  "Return non-nil when PID is a live process whose command is an Emacs.
+A pid file outlives a reboot, and the number can come back as any
+process; only an Emacs counts as the agent the file names."
+  (let ((comm (alist-get 'comm (process-attributes pid))))
+    (and comm (string-match-p "emacs" (downcase comm)) t)))
+
 (defun monk-agent-read-pid-file ()
   "Return the pid file as an alist when the agent it names is alive, else nil.
-A stale file from a crashed agent is removed."
+A stale file from a crashed agent, or from before a reboot, is removed."
   (let ((file (monk-agent-pid-file)))
     (when (file-readable-p file)
       (let* ((info (with-temp-buffer (insert-file-contents file)
                                      (monk-event-parse (string-trim (buffer-string)))))
              (pid (alist-get 'pid info)))
-        (if (and pid (process-attributes pid))
+        (if (and pid (monk-agent--pid-is-an-emacs-p pid))
             info
           (ignore-errors (delete-file file))
           nil)))))
+
+(defun monk-agent--refuse-second-agent ()
+  "Signal when another agent of this owner already runs on this state directory.
+Two agents would converge twice an hour each, and the second would
+take the socket and the pid file from the first, leaving it
+unreachable.  The message says how to reach or stop the one that
+runs.  The agent's own pid, as after a reload, is not another."
+  (let ((info (monk-agent-read-pid-file)))
+    (when (and info (not (eql (alist-get 'pid info) (emacs-pid))))
+      (signal 'monk-agent-error
+              (list (format (concat "an agent already runs here: pid %s, build %s, started %s, socket %s; "
+                                    "connect to it (M-x monk-connect), poke it (M-x monk-agent-poke), "
+                                    "or stop it first (its launchd job or systemd unit, or C-c in its terminal)")
+                            (alist-get 'pid info) (alist-get 'build info)
+                            (alist-get 'started info) (alist-get 'socket info)))))))
 
 (defun monk-agent--connection-filter (proc chunk)
   "Handle CHUNK from PROC; each complete line in it is one JSON request."

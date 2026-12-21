@@ -96,6 +96,14 @@ not running.  Nil, the default, enrolls nothing.  For instance
 \\=(class pushed), with `pushed: true' on those hosts in the inventory,
 and `monastery-dev-pull-guard' set to (not (class pushed)).")
 
+(defvar monastery-sync-pusher-guard nil
+  "A CELL guard over this machine: the sync runs from here where true.
+`rulebook-agent' on a machine where it is false runs the local policy
+alone, as `rulebook-local-agent' does, and says so: a home machine
+that has no route to the destinations would otherwise probe them and
+skip every transfer each hour.  Nil, the default, syncs from
+everywhere.  For instance \=(class development).")
+
 (defvar monastery-sync-push-seconds 3600
   "How long one push to a destination may take.
 The first push of a history the size of Emacs's is the case; a later
@@ -154,6 +162,16 @@ destination's checkout lines without connecting to it."
     (when (and machine (null (oref machine classes)))
       (oset machine classes (monk-hard-classes machine)))
     machine))
+
+(defun rulebook-sync-pusher-p (machine)
+  "Return non-nil when MACHINE is one the sync runs from.
+True without `monastery-sync-pusher-guard'.  The classes the
+inventory alone gives decide when no facts were gathered yet."
+  (or (null monastery-sync-pusher-guard)
+      (progn
+        (when (null (oref machine classes))
+          (oset machine classes (monk-hard-classes machine)))
+        (and (monk-cell-eval machine (monk-cell-guard monastery-sync-pusher-guard)) t))))
 
 (defun rulebook-sync-enroll-guard-p (machine)
   "Return non-nil when `monastery-sync-enroll-guard' holds for MACHINE."
@@ -359,12 +377,17 @@ From argv, else the environment, else the default."
   "Batch entry point: loop forever with the local policy and the sync.
 The destinations are the first command-line argument, else
 $RULEBOOK_SYNC_DEST, else `monastery-sync-default'; several are
-comma-separated."
+comma-separated.  On a machine `monastery-sync-pusher-guard' rules
+out, the local policy alone."
   (rulebook-agent-prepare)
-  (let ((destinations (rulebook-sync--agent-destinations)))
-    (message "rulebook: local policy, then sync to %s; C-c stops"
-             (mapconcat (lambda (d) (format "%s (%s)" (car d) (cdr d))) destinations ", "))
-    (monk-agent-main (rulebook-policy/agent-for destinations))))
+  (if (not (rulebook-sync-pusher-p (rulebook-self)))
+      (progn
+        (message "rulebook: local policy only, this machine does not sync (monastery-sync-pusher-guard); C-c stops")
+        (monk-agent-main #'rulebook-policy/user))
+    (let ((destinations (rulebook-sync--agent-destinations)))
+      (message "rulebook: local policy, then sync to %s; C-c stops"
+               (mapconcat (lambda (d) (format "%s (%s)" (car d) (cdr d))) destinations ", "))
+      (monk-agent-main (rulebook-policy/agent-for destinations)))))
 
 (defun rulebook-sync-agent ()
   "Batch entry point: loop forever syncing to the destinations, nothing else.

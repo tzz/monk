@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-19.1"
+(defconst monk-build "2026-12-21.1"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -317,6 +317,7 @@ they could upgrade.  An error in a function is logged and ignored.")
 (define-error 'monk-command-unchanged "Monk command ran without change" 'monk-error)
 (define-error 'monk-interrupted-error "Monk resource interrupted" 'monk-error)
 (define-error 'monk-deferred-error "Monk repair deferred" 'monk-error)
+(define-error 'monk-agent-error "Monk agent error" 'monk-error)
 ;; Signal `monk-deferred-error' from `monk-repair' with one string, the
 ;; reason, when the repair must not happen in this process: the result
 ;; is `skipped' with that comment, the run stays ok, nothing flaps.
