@@ -87,7 +87,7 @@
 When the drive report shows a number older than what you were told,
 the Emacs runs old code.")
 
-(defconst monk-build "2026-12-21.1"
+(defconst monk-build "2026-12-24.1"
   "The build tag: the date of the last change and a counter.
 Finer than `monk-version' so a report can tell two edits on one day
 apart.  Bumped with every change that reaches a hand-over.")
@@ -1587,11 +1587,15 @@ anything about a neighbour."
           (and name (monk-network-domain name)))))))
 
 (cl-defmethod monk-hard-classes ((m monk-machine))
-  "Return classes derived from the facts of M."
+  "Return classes derived from the facts of M.
+The domain M has is also published as the fact `domain', but only
+into facts that exist: a machine without facts must stay without, or
+the compile takes it for gathered and never asks the machine."
   (let ((classes nil)
         (domain (monk-machine-domain m)))
     (when domain
-      (setf (alist-get 'domain (oref m facts)) domain)
+      (when (oref m facts)
+        (setf (alist-get 'domain (oref m facts)) domain))
       (push (monk--class-symbol (concat "domain_" domain)) classes))
     (dolist (key '(kernel os-family distribution distribution-release arch pkg-mgr service-mgr))
       (let ((value (monk-machine-fact m key)))

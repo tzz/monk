@@ -6310,6 +6310,13 @@ mark while a host with domain nil is never marked."
     (should (equal "work-net" (monk-machine-domain (monk-inventory-find "box2"))))
     (should (memq 'domain_work_net (oref (monk-inventory-find "box2") classes)))
     (should (equal "work-net" (monk-machine-fact (monk-inventory-find "box2") 'domain)))
+    ;; a machine without facts gets none from its classes: the compile
+    ;; gathers facts only where there are none, and a `domain' alone
+    ;; passed for gathered facts (a laptop compiled without `darwin')
+    (let ((m (monk-inventory-find "box1")))
+      (oset m facts nil)
+      (should (memq 'domain_work_net (monk-hard-classes m)))
+      (should-not (oref m facts)))
     (should (equal "example.org" (monk-machine-domain (monk-inventory-find "pi"))))
     (should (memq 'domain_example_org (oref (monk-inventory-find "pi") classes)))
     (should-not (monk-machine-domain (monk-inventory-find "alone")))
@@ -11253,7 +11260,8 @@ gathered yet."
                 "           ((symbol-function 'rulebook-sync--agent-destinations) (lambda () '((\"work\" . \"box\")))))"
                 "   (setq monastery-sync-pusher-guard '%s)"
                 "   (rulebook-agent)"
-                "   (princ (format \"policy %%s\\n\" (if (eq monk-test--policy #'rulebook-policy/user) 'user 'agent)))))"))
+                "   (princ (format \"policy %%s\\n\" (if (eq monk-test--policy #'rulebook-policy/user) 'user 'agent)))"
+                "   (princ (format \"facts %%S\\n\" (oref (rulebook-self) facts)))))"))
          (run (lambda (host guard)
                 (let ((result (monk-test--rulebook-child example (format form host guard))))
                   (should (= 0 (car result)))
@@ -11261,7 +11269,9 @@ gathered yet."
     ;; the laptop is development: the sync runs from it
     (let ((out (funcall run "laptop" "(class development)")))
       (should (string-match-p "policy agent" out))
-      (should (string-match-p "local policy, then sync to work (box)" out)))
+      (should (string-match-p "local policy, then sync to work (box)" out))
+      ;; the guard read the inventory's classes and left no facts behind
+      (should (string-match-p "^facts nil$" out)))
     ;; the box is not: the user policy alone, and the line says why
     (let ((out (funcall run "box" "(class development)")))
       (should (string-match-p "policy user" out))
