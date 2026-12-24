@@ -120,8 +120,11 @@ when it is down.  Nil never restarts."
 (defcustom monk-watch-backend 'auto
   "How local filesystem changes are observed.
 `auto' uses fswatch when `monk-watch-fswatch-program' is on the path
-and the system is Darwin, else `filenotify'.  `fswatch' or `filenotify'
-force one.  nil watches nothing locally; remote polling still runs."
+and the system is Darwin, else `filenotify' where an interactive
+Emacs can read it (`monk-watch-filenotify-usable-p'), else nothing:
+a batch agent without fswatch sees local drift at its full converges
+only.  `fswatch' or `filenotify' force one.  nil watches nothing
+locally; remote polling still runs."
   :type '(choice (const auto) (const fswatch) (const filenotify) (const nil)))
 
 (defcustom monk-watch-follow-links t
@@ -216,6 +219,16 @@ this for its indicator.")
 A session does not gain or lose kernel notification support, so one
 probe per session is enough.  Tests bind this.")
 
+(defun monk-watch-filenotify-usable-p ()
+  "Return non-nil when this Emacs can act on file notifications.
+A library must be compiled in, and the Emacs must be interactive: the
+kernel's descriptor is a keyboard source to Emacs, read only by the
+command loop, which a batch Emacs never runs.  In batch the events
+sit unread, the descriptor reads as ready forever, and every process
+wait spins on it and skips the cleanup of exited children, which then
+hold their pipes until the process runs out of descriptors."
+  (and file-notify--library (not noninteractive) t))
+
 (defun monk-watch-notifications-work-p (&optional directory)
   "Return non-nil when file notifications are delivered for DIRECTORY.
 `file-notify--library' says a backend was compiled in, not that the
@@ -223,11 +236,14 @@ kernel delivers events.  Sandboxes and some network filesystems
 report a library and deliver nothing.  The first call creates a file
 in a temporary directory under DIRECTORY, by default the variable
 `temporary-file-directory', and waits up to `monk-watch-probe-timeout'
-for the event.  Later calls return the cached answer."
+for the event.  Later calls return the cached answer.  Where
+`monk-watch-filenotify-usable-p' is false there is no probe: its own
+event would be the first one left unread."
   (pcase monk-watch--delivery
     ('yes t)
     ('no nil)
-    (_ (setq monk-watch--delivery (if (monk-watch--probe directory) 'yes 'no))
+    (_ (setq monk-watch--delivery (if (and (monk-watch-filenotify-usable-p) (monk-watch--probe directory))
+                                      'yes 'no))
        (eq monk-watch--delivery 'yes))))
 
 (defun monk-watch--choose-backend ()
@@ -236,12 +252,15 @@ Decided by the option `monk-watch-backend'."
   (pcase monk-watch-backend
     ('auto (cond
             ((and (eq system-type 'darwin) (executable-find monk-watch-fswatch-program)) 'fswatch)
-            (file-notify--library 'filenotify)
+            ((monk-watch-filenotify-usable-p) 'filenotify)
             (t nil)))
     ('fswatch (if (executable-find monk-watch-fswatch-program) 'fswatch
                 (signal 'monk-error (list "fswatch is not on the path"))))
-    ('filenotify (if file-notify--library 'filenotify
-                   (signal 'monk-error (list "This Emacs has no file notification support"))))
+    ('filenotify (cond
+                  ((monk-watch-filenotify-usable-p) 'filenotify)
+                  (file-notify--library
+                   (signal 'monk-error (list "A batch Emacs cannot read file notifications; use fswatch")))
+                  (t (signal 'monk-error (list "This Emacs has no file notification support")))))
     (_ nil)))
 
 (defun monk-watch-file-watch-needed-p ()
@@ -765,7 +784,9 @@ machines get filesystem notifications; remote ones are polled every
                                    :nodes nodes :backend backend
                                    :path-index (monk-watch--build-index nodes))))
     (when (and local (null backend))
-      (monk-watch--log "warning: no local backend; local drift will not be seen"))
+      (monk-watch--log (if (and noninteractive file-notify--library)
+                           "warning: no local backend: a batch Emacs cannot read file notifications and fswatch is not on the path; local drift will not be seen"
+                         "warning: no local backend; local drift will not be seen")))
     (when (and (eq backend 'filenotify) (not (monk-watch-notifications-work-p)))
       (monk-watch--log "warning: file notifications are not delivered here; local drift will not be seen"))
     (setq monk-watch--current watch)
